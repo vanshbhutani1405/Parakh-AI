@@ -1,0 +1,2 @@
+livekit-agents[openai,gnani,silero]>=1.9.6,<2.0
+python-dotenv>=1.0.0
