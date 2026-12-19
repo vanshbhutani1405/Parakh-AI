@@ -31,6 +31,9 @@ class Settings(BaseModel):
     consent_version: str
     analyst_model: str = ""
     """Empty means the Analyst uses `live_model`."""
+    eval_model: str = "openai/gpt-oss-120b"
+    groq_api_key: str = Field(default="", repr=False)
+    """Empty disables the Evaluator loop; evaluate jobs wait in the queue."""
     analyst_rpm: int = Field(default=20, ge=1)
     analyst_tpm: int = Field(default=20_000, ge=1)
 
@@ -41,6 +44,9 @@ class Settings(BaseModel):
             raise RuntimeError(f"missing environment variables: {', '.join(missing)}")
         values = {name.lower(): os.environ[name].strip() for name in REQUIRED}
         values["analyst_model"] = os.environ.get("ANALYST_MODEL", "").strip()
+        values["groq_api_key"] = os.environ.get("GROQ_API_KEY", "").strip()
+        if os.environ.get("EVAL_MODEL", "").strip():
+            values["eval_model"] = os.environ["EVAL_MODEL"].strip()
         for name in ("ANALYST_RPM", "ANALYST_TPM"):
             raw = os.environ.get(name, "").strip()
             if raw:

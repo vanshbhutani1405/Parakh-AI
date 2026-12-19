@@ -14,7 +14,9 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from core.db import events, interviews, jobs, ledger_entries, sessions
+from sqlalchemy.exc import IntegrityError
+
+from core.db import evaluations, events, interviews, jobs, ledger_entries, sessions
 from core.plan import InterviewPlan
 
 EventKind = Literal["answer", "reply_planned", "playout", "session_started", "ownership", "session_ended"]
@@ -83,6 +85,8 @@ class SessionRecord(BaseModel):
     stop_requested: bool
     ended_at: datetime | None
     end_reason: str | None
+    decision: str | None
+    decided_at: datetime | None
 
 
 class NewEvent(BaseModel):
@@ -454,6 +458,40 @@ async def list_ledger(db: AsyncEngine, session_id: uuid.UUID) -> list[dict[str, 
             )
         ).mappings()
         return [dict(r) for r in rows]
+
+
+# --- evaluation -------------------------------------------------------------------------
+# One `evaluations` row per session, written once by the Evaluator. Reads of sessions and events
+# are read-only; nothing here changes the decision, which only the recruiter sets.
+
+
+async def get_evaluation(db: AsyncEngine, session_id: uuid.UUID) -> dict[str, Any] | None:
+    async with db.connect() as conn:
+        row = (await conn.execute(select(evaluations).where(evaluations.c.session_id == session_id))).mappings().first()
+    return dict(row) if row is not None else None
+
+
+async def save_evaluation(db: AsyncEngine, session_id: uuid.UUID, values: dict[str, Any]) -> bool:
+    """Insert the evaluation once. False when one already exists (a repeat or a lost race)."""
+    try:
+        async with db.begin() as conn:
+            if await conn.scalar(select(func.count()).select_from(evaluations).where(evaluations.c.session_id == session_id)):
+                return False
+            await conn.execute(insert(evaluations).values(id=uuid.uuid4(), session_id=session_id, **values))
+        return True
+    except IntegrityError:
+        return False
+
+
+async def evaluation_job(db: AsyncEngine, session_id: uuid.UUID) -> dict[str, Any] | None:
+    """State of the session's evaluate job, for the report when no evaluation exists yet."""
+    async with db.connect() as conn:
+        row = (
+            await conn.execute(
+                select(jobs.c.state, jobs.c.attempts, jobs.c.last_error).where(jobs.c.dedupe_key == f"evaluate:{session_id}")
+            )
+        ).mappings().first()
+    return dict(row) if row is not None else None
 
 
 # --- internals --------------------------------------------------------------------------

@@ -113,6 +113,54 @@ async def list_interviews(request: Request) -> list[dict]:
     ]
 
 
+@router.get("/sessions/{session_id}", dependencies=[Depends(require_recruiter)])
+async def get_session_report(session_id: uuid.UUID, request: Request) -> dict:
+    """Status, ordered transcript, verified evaluation, flags, timing and the recruiter's decision.
+
+    The evaluation is advisory evidence. There is no recommendation field: `decision` is only what
+    the recruiter saved, and nothing here sets it.
+    """
+    db = request.app.state.db
+    try:
+        s = await store.get_session(db, session_id)
+        interview = await store.get_interview(db, s.interview_id)
+    except store.NotFound:
+        raise HTTPException(404, "session not found") from None
+    transcript = [
+        {"event_id": e.id, "seq": e.seq, "speaker": e.speaker, "kind": e.kind, "text": e.text, "created_at": e.created_at}
+        for e in await store.list_events(db, session_id)
+        if e.kind in ("answer", "playout") and e.text
+    ]
+    row = await store.get_evaluation(db, session_id)
+    if row is not None:
+        evaluation = {
+            "state": "complete",
+            "model": row["model"],
+            "prompt_version": row["prompt_version"],
+            "rubric_version": row["rubric_version"],
+            "transcript_hash": row["transcript_hash"],
+            "score": row["score"],
+            "coverage": row["coverage"],
+            "flags": row["flags"],
+            "report": row["verified_report"],
+        }
+    else:
+        job = await store.evaluation_job(db, session_id)
+        state = {"pending": "pending", "claimed": "pending", "failed": "failed"}.get(job["state"] if job else "", "not_started")
+        evaluation = {"state": state, "attempts": job["attempts"] if job else 0, "error": job["last_error"] if job else None}
+    return {
+        "id": s.id,
+        "status": s.status,
+        "role": interview.role,
+        "duration_s": interview.duration_s,
+        "timing": {"started_at": s.started_at, "deadline_at": s.deadline_at, "ended_at": s.ended_at, "end_reason": s.end_reason},
+        "decision": s.decision,
+        "decided_at": s.decided_at,
+        "transcript": transcript,
+        "evaluation": evaluation,
+    }
+
+
 @router.post("/interviews/{interview_id}/invites", dependencies=[Depends(require_recruiter)])
 async def create_invite(interview_id: uuid.UUID, request: Request) -> dict:
     state = request.app.state

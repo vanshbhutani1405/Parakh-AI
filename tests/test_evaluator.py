@@ -1,0 +1,353 @@
+"""Evaluator tests: job flow, independence, persistence, idempotency, retry, isolation, report route.
+
+Model calls are fakes and the database is the per-test store database (SQLite by default).
+
+Run:  python -m unittest tests.test_evaluator -v
+"""
+
+import asyncio
+import json
+import re
+import unittest
+import unittest.mock
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from sqlalchemy import func, insert, select
+
+from agent import director as d
+from agent.recovery import ReplyStatus, SessionState, answer_event, playout_event, to_datetime
+from api import jobs
+from api.evaluator import Evaluator
+from core import scoring, store
+from core.db import evaluations, events, jobs as jobs_table, ledger_entries, sessions
+from tests import test_api as ta
+from tests import test_store as ts
+from tests.test_director import T0
+
+ROOT = Path(__file__).resolve().parent.parent
+QUESTION = "Tell me about your caching work and what you measured."
+ANSWER = "I designed a Redis cache with a five minute TTL and measured a ninety percent hit rate in production."
+QUOTE = "Redis cache with a five minute TTL"
+MARK = "TRANSCRIPT_SECRET_xyz"
+
+
+class RateLimited(Exception):
+    status_code = 429
+
+    def __init__(self, retry_after=None) -> None:
+        super().__init__("rate limited")
+        self.retry_after = retry_after
+
+
+def turns_of(request: str) -> list[dict]:
+    body = request.split("Transcript (one JSON object per turn, in order):\n")[1]
+    return [json.loads(line) for line in body.splitlines()]
+
+
+def build(request: str, scores=(4, 4, None), quote=QUOTE, claim="demonstrated", rationale="ok") -> str:
+    cand = next(t["event_id"] for t in turns_of(request) if t["speaker"] == "candidate")
+    items = []
+    for cid, score in zip(("python", "caching", "testing"), scores):
+        items.append({
+            "criterion_id": cid, "score": score, "anchor": score,
+            "claim_type": "none" if score is None else claim, "rationale": rationale,
+            "evidence": [] if score is None else [{"event_id": cand, "quote": quote}],
+        })
+    return json.dumps({"criteria": items})
+
+
+class Fake:
+    """Each call takes the next scripted step: a callable(request), a string, or an exception."""
+
+    def __init__(self, *script) -> None:
+        self.script, self.requests = list(script), []
+
+    @property
+    def calls(self) -> int:
+        return len(self.requests)
+
+    async def __call__(self, instructions: str, request: str) -> str:
+        i = len(self.requests)
+        self.requests.append(request)
+        step = self.script[min(i, len(self.script) - 1)]
+        if isinstance(step, BaseException):
+            raise step
+        return step(request) if callable(step) else step
+
+
+class Completed:
+    """Helpers that finish an interview with a real transcript."""
+
+    async def finish_interview(self, answer: str | None = ANSWER) -> uuid.UUID | None:
+        state, version = await self.start()
+        event_id = None
+        r = await store.append_event(
+            self.db, self.sid, "agent-a", version, playout_event("r0", "t0", QUESTION, ReplyStatus.DELIVERED), state
+        )
+        version = r.version
+        if answer is not None:
+            r = await store.append_event(self.db, self.sid, "agent-a", version, answer_event("t1", answer), state)
+            version, event_id = r.version, r.event.id
+        await store.complete_session(self.db, self.sid, "agent-a", version, state, "completed", datetime.now(UTC))
+        self.now = datetime.now(UTC) + timedelta(seconds=2)  # past the job's due time (1 s DB clock resolution)
+        return event_id
+
+    async def evaluation(self) -> dict | None:
+        return await store.get_evaluation(self.db, self.sid)
+
+    async def job(self) -> dict:
+        async with self.db.connect() as conn:
+            return dict((await conn.execute(select(jobs_table).where(jobs_table.c.dedupe_key == f"evaluate:{self.sid}"))).mappings().one())
+
+    def evaluator(self, generate) -> Evaluator:
+        return Evaluator(self.db, generate, "test/eval-model", clock=lambda: self.now)
+
+
+class EvaluatorCase(Completed, ts.StoreCase):
+    pass
+
+
+class FlowTests(EvaluatorCase):
+    async def test_completion_runs_two_independent_identical_calls_and_persists_one_verified_evaluation(self) -> None:
+        await self.finish_interview()
+        fake = Fake(lambda r: build(r, (4, 4, None), rationale="FIRST-PASS"), lambda r: build(r, (4, 5, None), rationale="SECOND-PASS"))
+        self.assertTrue(await self.evaluator(fake).run_once())
+        self.assertEqual(fake.calls, 2)
+        a, b = fake.requests
+        self.assertEqual(a, b)  # same completed interview, byte for byte
+        self.assertNotIn("FIRST-PASS", b)
+        self.assertNotIn("SECOND-PASS", a)
+        row = await self.evaluation()
+        self.assertEqual((row["model"], row["prompt_version"], row["rubric_version"]), ("test/eval-model", scoring.EVAL_PROMPT_VERSION, scoring.rubric_version(self.plan)))
+        self.assertEqual(len(row["runs_json"]["passes"]), 2)
+        report = row["verified_report"]
+        by = {c["criterion_id"]: c for c in report["criteria"]}
+        self.assertEqual((by["python"]["status"], by["python"]["score"]), ("assessed", 4.0))
+        self.assertEqual((by["caching"]["score"], "score_mismatch" in by["caching"]["flags"]), (4.5, True))
+        self.assertEqual((by["testing"]["status"], by["testing"]["score"]), ("unassessed", None))
+        self.assertEqual(report["coverage"], round(2 / 3, 4))
+        self.assertEqual(row["score"], 85.0)  # 100 * (4 + 4.5) / (5 * 2)
+        self.assertEqual((await self.job())["state"], "done")
+
+    async def test_request_has_only_rubric_and_transcript(self) -> None:
+        await self.finish_interview()
+        fake = Fake(build)
+        await self.evaluator(fake).run_once()
+        request = fake.requests[0]
+        self.assertEqual([t["speaker"] for t in turns_of(request)], ["agent", "candidate"])
+        for word in ("ledger", "decision", "jd text", "invite", "consent"):
+            self.assertNotIn(word, request.lower().replace("decisions", ""))
+
+    async def test_the_evaluator_changes_no_session_event_ledger_or_decision(self) -> None:
+        await self.finish_interview()
+        async with self.db.connect() as conn:
+            before = dict((await conn.execute(select(sessions))).mappings().one())
+            n = await conn.scalar(select(func.count()).select_from(events))
+        await self.evaluator(Fake(build)).run_once()
+        async with self.db.connect() as conn:
+            after = dict((await conn.execute(select(sessions))).mappings().one())
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(events)), n)
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(ledger_entries)), 0)
+        self.assertEqual(before, after)
+        self.assertIsNone(after["decision"])
+
+    async def test_fabricated_quote_in_one_pass_leaves_the_criterion_unresolved_not_scored(self) -> None:
+        await self.finish_interview()
+        fake = Fake(lambda r: build(r, (4, 4, None), quote="a sentence the candidate never said"), build)
+        await self.evaluator(fake).run_once()
+        report = (await self.evaluation())["verified_report"]
+        by = {c["criterion_id"]: c for c in report["criteria"]}
+        self.assertEqual((by["python"]["status"], by["python"]["score"]), ("unresolved", None))
+        self.assertIn("invalid_quote", by["python"]["flags"])
+        self.assertEqual((report["score"], report["coverage"]), (None, 0.0))  # nothing assessed; never a zero
+
+    async def test_hypothetical_claims_and_disagreement_are_unresolved(self) -> None:
+        await self.finish_interview()
+        fake = Fake(lambda r: build(r, (1, 4, None)), lambda r: build(r, (4, 4, None), claim="hypothetical"))
+        await self.evaluator(fake).run_once()
+        by = {c["criterion_id"]: c for c in (await self.evaluation())["verified_report"]["criteria"]}
+        self.assertEqual(by["python"]["status"], "unresolved")
+        self.assertEqual(by["caching"]["status"], "unresolved")
+        self.assertIn("claim_hypothetical", by["caching"]["flags"])
+
+    async def test_no_candidate_answers_means_no_call_and_everything_unassessed(self) -> None:
+        await self.finish_interview(answer=None)
+        fake = Fake(build)
+        await self.evaluator(fake).run_once()
+        row = await self.evaluation()
+        self.assertEqual((fake.calls, row["score"], row["coverage"]), (0, None, 0.0))
+        self.assertTrue(all(c["status"] == "unassessed" for c in row["verified_report"]["criteria"]))
+
+    async def test_incomplete_session_is_not_evaluated(self) -> None:
+        await self.start()
+        async with self.db.begin() as conn:
+            await conn.execute(insert(jobs_table).values(
+                id=uuid.uuid4(), session_id=self.sid, kind="evaluate", dedupe_key=f"evaluate:{self.sid}", due_at=func.now()))
+        self.now = datetime.now(UTC) + timedelta(seconds=2)
+        fake = Fake(build)
+        await self.evaluator(fake).run_once()
+        self.assertEqual((fake.calls, await self.evaluation(), (await self.job())["last_error"]), (0, None, "not_completed"))
+
+    async def test_logs_never_contain_transcript_text(self) -> None:
+        await self.finish_interview(f"{ANSWER} {MARK}")
+        with self.assertLogs("parakh.evaluator", level="INFO") as logs:
+            await self.evaluator(Fake(lambda r: build(r, rationale=MARK))).run_once()
+        self.assertNotIn(MARK, "\n".join(logs.output))
+
+
+class IdempotencyTests(EvaluatorCase):
+    async def test_a_duplicate_job_makes_no_call_and_no_second_row(self) -> None:
+        await self.finish_interview()
+        fake = Fake(build)
+        await self.evaluator(fake).run_once()
+        async with self.db.begin() as conn:
+            await conn.execute(insert(jobs_table).values(
+                id=uuid.uuid4(), session_id=self.sid, kind="evaluate", dedupe_key=f"evaluate:{self.sid}:again", due_at=func.now()))
+        self.assertTrue(await self.evaluator(fake).run_once())
+        async with self.db.connect() as conn:
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(evaluations)), 1)
+        self.assertEqual(fake.calls, 2)  # the first run's two passes only
+
+    async def test_completion_enqueues_one_evaluate_job_and_save_is_repeatable(self) -> None:
+        await self.finish_interview()
+        async with self.db.connect() as conn:
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(jobs_table).where(jobs_table.c.kind == "evaluate")), 1)
+        values = dict(transcript_hash="h", rubric_version="r", model="m", prompt_version="p", runs_json={}, verified_report={}, flags=[], score=None, coverage=0.0)
+        self.assertTrue(await store.save_evaluation(self.db, self.sid, values))
+        self.assertFalse(await store.save_evaluation(self.db, self.sid, values))
+
+    async def test_transcript_hash_is_stable_across_runs(self) -> None:
+        await self.finish_interview()
+        turns = scoring.freeze_transcript(await store.list_events(self.db, self.sid))
+        self.assertEqual(scoring.transcript_hash(turns, self.plan), scoring.transcript_hash(scoring.freeze_transcript(await store.list_events(self.db, self.sid)), self.plan))
+        await self.evaluator(Fake(build)).run_once()
+        self.assertEqual((await self.evaluation())["transcript_hash"], scoring.transcript_hash(turns, self.plan))
+
+
+class RetryTests(EvaluatorCase):
+    async def test_transient_failure_retries_later_and_saves_once(self) -> None:
+        await self.finish_interview()
+        fake = Fake(RuntimeError("boom"), build)
+        e = self.evaluator(fake)
+        await e.run_once()
+        row = await self.job()
+        self.assertEqual((row["state"], row["attempts"], row["last_error"]), ("pending", 1, "RuntimeError"))
+        self.assertIsNone(await self.evaluation())
+        self.assertFalse(await e.run_once())  # not due yet
+        self.now += timedelta(minutes=5)
+        self.assertTrue(await e.run_once())
+        self.assertEqual((await self.job())["state"], "done")
+        async with self.db.connect() as conn:
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(evaluations)), 1)
+
+    async def test_malformed_pass_is_retried_then_fails_with_no_fabricated_result(self) -> None:
+        await self.finish_interview()
+        fake = Fake("not json")
+        e = self.evaluator(fake)
+        for _ in range(5):
+            await e.run_once()
+            self.now += timedelta(minutes=10)
+        row = await self.job()
+        self.assertEqual((row["state"], row["attempts"], row["last_error"]), ("failed", jobs.MAX_ATTEMPTS, "EvalFormatError"))
+        self.assertIsNone(await self.evaluation())
+
+    async def test_one_bad_pass_saves_nothing(self) -> None:
+        await self.finish_interview()
+        await self.evaluator(Fake(build, "{}")).run_once()
+        self.assertIsNone(await self.evaluation())
+        self.assertEqual((await self.job())["state"], "pending")
+
+    async def test_rate_limit_honours_retry_after(self) -> None:
+        await self.finish_interview()
+        await self.evaluator(Fake(RateLimited(retry_after=40))).run_once()
+        row = await self.job()
+        self.assertEqual((row["state"], row["last_error"]), ("pending", "rate_limited"))
+        self.assertGreaterEqual(row["due_at"], self.now + timedelta(seconds=40))
+
+    async def test_timeout_is_retryable(self) -> None:
+        await self.finish_interview()
+
+        async def hang(*_):
+            await asyncio.sleep(60)
+
+        with unittest.mock.patch("api.evaluator.CALL_TIMEOUT_S", 0.05):
+            await self.evaluator(hang).run_once()
+        self.assertEqual((await self.job())["last_error"], "TimeoutError")
+
+
+class IsolationTests(EvaluatorCase):
+    async def test_a_stuck_evaluator_does_not_block_a_live_interview(self) -> None:
+        await self.finish_interview()
+        other = await store.create_session(self.db, self.interview_id, f"hash-{uuid.uuid4().hex}", datetime.now(UTC) + timedelta(days=1))
+        claimed = await store.claim_ownership(self.db, other.id, "agent-b")
+        state = SessionState(director=d.start(self.plan, T0).snapshot)
+        started = await store.start_session(
+            self.db, other.id, "agent-b", claimed.version, state,
+            to_datetime(state.director.started_at), to_datetime(state.director.deadline_at),
+        )
+        release, entered = asyncio.Event(), asyncio.Event()
+
+        async def stuck(*_):
+            entered.set()
+            await release.wait()
+            return "{}"
+
+        stop = asyncio.Event()
+        task = asyncio.create_task(self.evaluator(stuck).run(stop))
+        await asyncio.wait_for(entered.wait(), 5)
+        try:
+            r = await asyncio.wait_for(
+                store.append_event(self.db, other.id, "agent-b", started.version, answer_event("t1", "live answer"), state), 5
+            )
+            self.assertFalse(r.replayed)
+        finally:
+            stop.set()
+            release.set()
+            await asyncio.wait_for(task, 5)
+
+    def test_voice_agent_never_imports_api_and_evaluator_writes_only_evaluations(self) -> None:
+        for path in (ROOT / "agent").glob("*.py"):
+            self.assertIsNone(re.search(r"^\s*(from|import)\s+api\b", path.read_text(encoding="utf-8"), re.M), path.name)
+        source = (ROOT / "api" / "evaluator.py").read_text(encoding="utf-8")
+        for forbidden in ("append_event", "complete_session", "start_session", "claim_ownership", "append_ledger",
+                          "request_stop", "decision=", "decided_at", "update(sessions"):
+            self.assertNotIn(forbidden, source, forbidden)
+
+
+class ReportRouteTests(Completed, ta.ApiCase):
+    async def test_requires_the_recruiter_token_and_404s_unknown_sessions(self) -> None:
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            status, _, _ = await ta.call(self.app, "GET", f"/v1/sessions/{self.sid}", headers)
+            self.assertEqual(status, 401)
+        status, _, _ = await ta.call(self.app, "GET", f"/v1/sessions/{uuid.uuid4()}", ta.RECRUITER)
+        self.assertEqual(status, 404)
+
+    async def test_report_has_transcript_evidence_flags_and_no_automatic_decision(self) -> None:
+        await self.finish_interview()
+        status, data, _ = await ta.call(self.app, "GET", f"/v1/sessions/{self.sid}", ta.RECRUITER)
+        self.assertEqual((status, data["status"], data["evaluation"]["state"]), (200, "completed", "pending"))
+        await self.evaluator(Fake(build)).run_once()
+        _, data, _ = await ta.call(self.app, "GET", f"/v1/sessions/{self.sid}", ta.RECRUITER)
+        ev = data["evaluation"]
+        self.assertEqual((ev["state"], ev["report"]["advisory"]), ("complete", True))
+        self.assertEqual([t["speaker"] for t in data["transcript"]], ["agent", "candidate"])
+        quote = ev["report"]["criteria"][0]["quotes"][0]
+        turn = next(t for t in data["transcript"] if t["event_id"] == quote["event_id"])  # review link resolves to the candidate turn
+        self.assertEqual((turn["speaker"], turn["text"][quote["start"] : quote["end"]]), ("candidate", QUOTE))
+        self.assertIsNone(data["decision"])
+        self.assertFalse({"recommendation", "hire", "verdict"} & set(data) | {"recommendation", "hire", "verdict"} & set(ev))
+
+    async def test_failed_evaluation_is_surfaced_for_review(self) -> None:
+        await self.finish_interview()
+        e = self.evaluator(Fake("not json"))
+        for _ in range(4):
+            await e.run_once()
+            self.now += timedelta(minutes=10)
+        _, data, _ = await ta.call(self.app, "GET", f"/v1/sessions/{self.sid}", ta.RECRUITER)
+        self.assertEqual((data["evaluation"]["state"], data["evaluation"]["error"]), ("failed", "EvalFormatError"))
+
+
+if __name__ == "__main__":
+    unittest.main()

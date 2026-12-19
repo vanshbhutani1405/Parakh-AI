@@ -134,3 +134,7 @@ Tests (in-process, SQLite, fake LiveKit and planner):
 ### Windows Smart App Control blocks the live LLM
 
 On this machine Smart App Control is in enforce mode and blocks the unsigned native module `jiter` (Code Integrity event 3077). The `openai` SDK imports `jiter`, and LiveKit Inference uses that SDK for streaming chat, so every LLM call fails before any request is sent. Run the agent where this policy does not apply (for example Linux, WSL or LiveKit Cloud), or change the policy on this machine.
+
+## Phase 5 and 6: Analyst and Evaluator
+
+`python -m api.main` also starts two background consumers. The Analyst writes criterion-linked evidence to `ledger_entries`. After a session completes, the Evaluator makes two independent `EVAL_MODEL` calls on Groq (needs `GROQ_API_KEY`; without it evaluate jobs wait in the queue), verifies every quote in Python and stores one advisory evaluation. Read it with `GET /v1/sessions/{id}` (recruiter token). No hiring decision is made automatically.

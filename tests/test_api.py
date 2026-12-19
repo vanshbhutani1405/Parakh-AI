@@ -139,7 +139,7 @@ class ApiCase(ts.StoreCase):
         await super().asyncSetUp()
         self.generate = FakeGenerate(plan_json())
         self.gateway = FakeGateway(self.db)
-        self.app = create_app(SETTINGS, db=self.db, gateway=self.gateway, generate=self.generate, start_analyst=False)
+        self.app = create_app(SETTINGS, db=self.db, gateway=self.gateway, generate=self.generate, start_analyst=False, start_evaluator=False)
         self.lifespan = self.app.router.lifespan_context(self.app)
         await self.lifespan.__aenter__()
 
