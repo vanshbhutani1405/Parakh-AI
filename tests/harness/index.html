@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Parakh Phase 1 voice harness</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; color: #1a1a1a; }
+  button { font-size: 1rem; padding: .5rem 1.25rem; margin-right: .5rem; }
+  dl { display: grid; grid-template-columns: 11rem 1fr; gap: .4rem 1rem; }
+  dt { color: #555; }
+  dd { margin: 0; font-weight: 600; }
+  table { border-collapse: collapse; margin-top: 1rem; width: 100%; }
+  td, th { border-bottom: 1px solid #ddd; padding: .25rem .5rem; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+</style>
+</head>
+<body>
+<h1>Parakh voice harness</h1>
+<p>Local Phase 1 test page. Not the product UI.</p>
+<button id="connect">Connect and speak</button>
+<button id="end" disabled>End</button>
+<dl>
+  <dt>Connection</dt><dd id="conn">disconnected</dd>
+  <dt>Room</dt><dd id="room">-</dd>
+  <dt>Interviewer</dt><dd id="agent">not in room</dd>
+  <dt>You</dt><dd id="you">-</dd>
+  <dt>Median gap</dt><dd id="median">-</dd>
+</dl>
+<table>
+  <thead><tr><th>Reply</th><th>Your speech end to first audible reply (ms)</th></tr></thead>
+  <tbody id="gaps"></tbody>
+</table>
+<script src="https://cdn.jsdelivr.net/npm/livekit-client@2/dist/livekit-client.umd.min.js"></script>
+<script>
+const LK = LivekitClient;
+const $ = (id) => document.getElementById(id);
+const LEVEL = 0.02;        // RMS level treated as audible
+const SILENCE_MS = 300;    // quiet time that ends a speech burst
+let room = null;
+let audioCtx = null;
+const gaps = [];
+window.harness = { gaps, events: [] };  // inspectable from the console
+
+function meter(mediaStreamTrack, onStart, onEnd) {
+  const src = audioCtx.createMediaStreamSource(new MediaStream([mediaStreamTrack]));
+  const analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  src.connect(analyser);
+  const buf = new Float32Array(analyser.fftSize);
+  let active = false, lastLoud = 0;
+  const tick = () => {
+    if (!room) return;
+    analyser.getFloatTimeDomainData(buf);
+    let sum = 0; for (const v of buf) sum += v * v;
+    const rms = Math.sqrt(sum / buf.length), now = performance.now();
+    if (rms > LEVEL) { lastLoud = now; if (!active) { active = true; onStart(now); } }
+    else if (active && now - lastLoud > SILENCE_MS) { active = false; onEnd(lastLoud); }
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+let lastUserEnd = null, awaitingReply = false;
+function userStart() { $("you").textContent = "speaking"; awaitingReply = false; }
+function userEnd(t) { $("you").textContent = "silent"; lastUserEnd = t; awaitingReply = true; window.harness.events.push(["user_end", t]); }
+function agentAudioStart(t) {
+  window.harness.events.push(["agent_audio_start", t]);
+  if (awaitingReply && lastUserEnd !== null) {
+    const gap = Math.round(t - lastUserEnd);
+    gaps.push(gap); awaitingReply = false;
+    const row = document.createElement("tr");
+    row.innerHTML = `<td>${gaps.length}</td><td>${gap}</td>`;
+    $("gaps").appendChild(row);
+    const s = [...gaps].sort((a, b) => a - b);
+    $("median").textContent = `${s[Math.floor(s.length / 2)]} ms (n=${s.length})`;
+  }
+}
+
+function agentState(p) {
+  const state = p.attributes["lk.agent.state"];
+  if (state) $("agent").textContent = state;
+}
+
+$("connect").onclick = async () => {
+  $("connect").disabled = true;
+  try {
+    audioCtx = new AudioContext();
+    const res = await fetch("/session", { method: "POST" });
+    if (!res.ok) throw new Error(`session request failed: ${res.status}`);
+    const { url, token, room: name } = await res.json();
+    $("room").textContent = name;
+    room = new LK.Room();
+    room.on(LK.RoomEvent.ConnectionStateChanged, (s) => { $("conn").textContent = s; });
+    room.on(LK.RoomEvent.ParticipantConnected, (p) => { if (p.isAgent) $("agent").textContent = "joined"; });
+    room.on(LK.RoomEvent.ParticipantDisconnected, (p) => { if (p.isAgent) $("agent").textContent = "interviewer reconnecting"; });
+    room.on(LK.RoomEvent.ParticipantAttributesChanged, (_, p) => { if (p.isAgent) agentState(p); });
+    room.on(LK.RoomEvent.TrackSubscribed, (track, _, p) => {
+      if (track.kind !== "audio") return;
+      document.body.appendChild(track.attach());
+      if (p.isAgent) meter(track.mediaStreamTrack, agentAudioStart, () => {});
+    });
+    room.on(LK.RoomEvent.Disconnected, () => {
+      document.querySelectorAll("audio").forEach((el) => el.remove());
+      $("conn").textContent = "disconnected"; $("agent").textContent = "not in room"; $("you").textContent = "-";
+      $("end").disabled = true; $("connect").disabled = false; room = null;
+    });
+    await room.connect(url, token);
+    await room.startAudio();
+    await room.localParticipant.setMicrophoneEnabled(true);
+    const mic = room.localParticipant.getTrackPublication(LK.Track.Source.Microphone);
+    meter(mic.track.mediaStreamTrack, userStart, userEnd);
+    $("end").disabled = false;
+  } catch (err) {
+    if (room) await room.disconnect();
+    $("conn").textContent = `error: ${err.message}`;
+    $("connect").disabled = false;
+  }
+};
+
+$("end").onclick = async () => { if (room) await room.disconnect(); };
+</script>
+</body>
+</html>

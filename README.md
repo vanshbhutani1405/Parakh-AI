@@ -7,27 +7,56 @@ AI voice technical screen. The locked specification is [FINAL_ARCHITECTURE.md](F
 ```powershell
 .\venv\Scripts\python.exe -m pip install -r requirements.lock
 Copy-Item .env.example .env
+.\venv\Scripts\python.exe -m livekit.agents download-files
 ```
 
-Fill in the secrets in `.env`. Never commit it.
+Fill in the secrets in `.env`. Never commit it. The agent needs `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVE_MODEL`, `AGENT_NAME`, `GNANI_API_KEY`, `GNANI_STT_MODEL`, `GNANI_TTS_MODEL` and `GNANI_VOICE`. It refuses to start and names any that are missing.
+
+## Phase 1 voice prototype
+
+Start the agent, then the local harness, each in its own terminal:
+
+```powershell
+.\venv\Scripts\python.exe -m agent.worker dev
+```
+
+```powershell
+.\venv\Scripts\python.exe -m tests.harness.server
+```
+
+Open http://127.0.0.1:8787 in Chrome or Edge, click **Connect and speak**, and allow the microphone. The harness server binds to 127.0.0.1 only. It creates a fresh room, dispatches `AGENT_NAME` once, and returns a 10-minute token that can join only that room and publish only a microphone. API secrets never reach the browser.
+
+Scripted real-provider test (16-bit mono WAV clips; prints timings only):
+
+```powershell
+.\venv\Scripts\python.exe -m tests.harness.voice_e2e answer1.wav interrupt.wav answer2.wav
+```
+
+Offline unit tests:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_sentence_tts -v
+```
 
 ## Engineering notes
 
-### Gnani TTS streaming limitation (livekit-plugins-gnani 1.9.6)
+### Sentence-level Timbre synthesis (livekit-agents 1.9.6, livekit-plugins-gnani 1.9.6)
 
-Found by reading the installed source in `livekit/plugins/gnani/tts.py`. This has not yet been tested against the live API.
+- In livekit-agents 1.9 a `SynthesizeStream` carries one segment. Text pushed after its first flush is ignored with a deprecation warning. This is SDK-wide, not Gnani-specific. The Phase 0 note that the Gnani `stream()` drops text after the first flush is this contract.
+- AgentSession never flushes mid-reply. It splits LLM output at `FlushSentinel` into separate segments and opens a new stream for each, and the default `tts_node` pushes all chunks and then calls `end_input()` once. So no reply text is dropped. Measured live: every reply logged `input_chars == synth_chars`.
+- The Gnani plugin's own `stream()` waits for the whole reply and sends it as one request, so speech cannot start until the LLM finishes. The agent therefore wraps Gnani TTS in `tts.StreamAdapter`. The adapter splits text into sentences with blingfire and awaits one `synthesize()` call per sentence, in order. Each call opens one Timbre WebSocket (`synthesize_method="websocket"`), so at most one Timbre socket is open per reply (measured maximum: 1).
+- Known risk: if a sentence's WebSocket fails after sending some audio, the SDK retry re-synthesizes that sentence, and `StreamAdapter` forwards both attempts. That would repeat part of a sentence. This has not been observed.
 
-- `TTS.stream()` returns `SynthesizeStream`. It buffers all pushed text until the first flush, sends that text as one WebSocket request, and then stops reading input. Any text pushed after the first flush is never synthesized. AgentSession uses `stream()` by default when the TTS reports `streaming=True`, which this plugin does.
-- `TTS.synthesize(text)` with `synthesize_method="websocket"` returns `WebSocketChunkedStream`. It opens one WebSocket per call and sends one complete request, which matches Timbre's one-request-per-connection model.
-- **Phase 1 must investigate sentence-level synthesis using the installed SDK** (one sentence per `synthesize()` call) and confirm that no LLM text is dropped. No workaround has been implemented.
+### Barge-in and cancellation (measured live)
 
-### Interrupted synthesis cancellation (source reading, unverified live)
+- Interruptions use the SDK defaults: the adaptive detector on LiveKit Cloud, with `resume_false_interruption=True` and `false_interruption_timeout=2.0`. When the candidate speaks, playout is paused at once and the agent switches to listening. Synthesis continues in the background so a cough can resume the sentence. When a Prisma final confirms a real interruption, the speech is marked interrupted, its tasks are cancelled and the buffer is cleared. No agent audio reached the client after the pause in any test run.
+- The SDK disables interruptions for the first 3 seconds of the agent's first speech while echo cancellation warms up (`aec_warmup_duration`).
+- Cancelling a Timbre request mid-synthesis sends no provider message. The socket is closed, and it took 1.08 to 1.23 seconds to close in live tests (n=5), not 10 seconds. Late frames are discarded because the stream has no consumer.
 
-- The plugin sends no cancel message to Gnani. Interruption relies on the LiveKit base classes: `ChunkedStream.aclose()` and `SynthesizeStream.aclose()` call `aio.cancel_and_wait()` on the running task.
-- Cancellation raises `CancelledError` inside the `async for msg in ws` loop. The plugin's `except Exception` handlers do not catch it, so it propagates and the `async with websockets.connect(...)` block closes the socket. This matches the spec's "cancel by closing the socket on barge-in".
-- The close handshake uses `close_timeout=10`, so a slow server close may hold the connection for up to 10 seconds. That counts against Gnani's 20-connection account limit.
-- Phase 1 must confirm with a live barge-in that playout stops promptly, that late audio chunks are discarded, and that the socket is released.
+### Voice
 
-### Voice not verified
+`GNANI_VOICE=Pranav` with `timbre-v2.5` and `language="en-IN"` synthesized successfully on this account (36 sentence requests).
 
-`GNANI_VOICE=Pranav` is the plugin's default voice for `timbre-v2.5`. **Whether it is enabled on this account as an English voice is unverified.** Confirm it with a live synthesis call in Phase 1.
+### Windows Smart App Control blocks the live LLM
+
+On this machine Smart App Control is in enforce mode and blocks the unsigned native module `jiter` (Code Integrity event 3077). The `openai` SDK imports `jiter`, and LiveKit Inference uses that SDK for streaming chat, so every LLM call fails before any request is sent. Run the agent where this policy does not apply (for example Linux, WSL or LiveKit Cloud), or change the policy on this machine.
