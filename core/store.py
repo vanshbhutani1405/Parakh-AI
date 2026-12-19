@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import func, insert, select, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from core.db import events, interviews, jobs, sessions
+from core.db import events, interviews, jobs, ledger_entries, sessions
 from core.plan import InterviewPlan
 
 EventKind = Literal["answer", "reply_planned", "playout", "session_started", "ownership", "session_ended"]
@@ -344,6 +344,116 @@ async def latest_answer_seq(db: AsyncEngine, session_id: uuid.UUID) -> int:
             select(func.max(events.c.seq)).where(events.c.session_id == session_id, events.c.kind == "answer")
         )
     return value or 0
+
+
+# --- evidence ledger --------------------------------------------------------------------
+# Read-only access to events plus inserts into `ledger_entries`. Nothing here writes sessions or
+# events, so the Analyst cannot affect progression, the deadline, the snapshot or any reply.
+
+
+class AnalysisInput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    answer: EventRecord
+    question: str | None
+    """The last agent speech delivered before the answer, as actually spoken."""
+    plan: InterviewPlan
+
+
+class LedgerEntry(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    criterion_id: str
+    evidence: dict[str, Any]
+    gaps: list[str]
+    coverage: float
+
+
+async def analysis_input(db: AsyncEngine, session_id: uuid.UUID, event_id: uuid.UUID) -> AnalysisInput:
+    """What the Analyst needs for one committed candidate answer. NotFound if it is not one."""
+    async with db.connect() as conn:
+        row = (
+            await conn.execute(
+                select(events).where(
+                    events.c.id == event_id,
+                    events.c.session_id == session_id,
+                    events.c.kind == "answer",
+                    events.c.speaker == "candidate",
+                )
+            )
+        ).mappings().first()
+        if row is None:
+            raise NotFound(f"answer {event_id}")
+        answer = _event(row)
+        plan_json = await conn.scalar(
+            select(interviews.c.plan_json)
+            .select_from(sessions.join(interviews, sessions.c.interview_id == interviews.c.id))
+            .where(sessions.c.id == session_id)
+        )
+        question = await conn.scalar(
+            select(events.c.text)
+            .where(
+                events.c.session_id == session_id,
+                events.c.kind == "playout",
+                events.c.seq < answer.seq,
+                events.c.text.is_not(None),
+            )
+            .order_by(events.c.seq.desc())
+            .limit(1)
+        )
+    return AnalysisInput(answer=answer, question=question or None, plan=InterviewPlan.model_validate(plan_json))
+
+
+async def append_ledger(
+    db: AsyncEngine, session_id: uuid.UUID, event_id: uuid.UUID, entries: list[LedgerEntry]
+) -> int:
+    """Insert entries not already stored for (event, criterion). Safe to repeat; returns rows added."""
+    async with db.begin() as conn:
+        have = set(
+            (await conn.scalars(select(ledger_entries.c.criterion_id).where(ledger_entries.c.candidate_event_id == event_id))).all()
+        )
+        fresh = [e for e in entries if e.criterion_id not in have]
+        for e in fresh:
+            await conn.execute(
+                insert(ledger_entries).values(
+                    id=uuid.uuid4(),
+                    session_id=session_id,
+                    candidate_event_id=event_id,
+                    criterion_id=e.criterion_id,
+                    evidence_json=e.evidence,
+                    gaps=e.gaps,
+                    coverage=e.coverage,
+                )
+            )
+        return len(fresh)
+
+
+async def ledger_has(db: AsyncEngine, event_id: uuid.UUID) -> bool:
+    async with db.connect() as conn:
+        return bool(
+            await conn.scalar(select(func.count()).select_from(ledger_entries).where(ledger_entries.c.candidate_event_id == event_id))
+        )
+
+
+async def list_ledger(db: AsyncEngine, session_id: uuid.UUID) -> list[dict[str, Any]]:
+    """Ledger rows in source order (event seq), then criterion."""
+    async with db.connect() as conn:
+        rows = (
+            await conn.execute(
+                select(
+                    events.c.seq,
+                    ledger_entries.c.candidate_event_id,
+                    ledger_entries.c.criterion_id,
+                    ledger_entries.c.evidence_json,
+                    ledger_entries.c.gaps,
+                    ledger_entries.c.coverage,
+                )
+                .select_from(ledger_entries.join(events, ledger_entries.c.candidate_event_id == events.c.id))
+                .where(ledger_entries.c.session_id == session_id)
+                .order_by(events.c.seq, ledger_entries.c.criterion_id)
+            )
+        ).mappings()
+        return [dict(r) for r in rows]
 
 
 # --- internals --------------------------------------------------------------------------

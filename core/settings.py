@@ -29,10 +29,22 @@ class Settings(BaseModel):
     web_origin: str
     recruiter_token: str = Field(repr=False)
     consent_version: str
+    analyst_model: str = ""
+    """Empty means the Analyst uses `live_model`."""
+    analyst_rpm: int = Field(default=20, ge=1)
+    analyst_tpm: int = Field(default=20_000, ge=1)
 
     @classmethod
     def from_env(cls) -> "Settings":
         missing = [name for name in REQUIRED if not os.environ.get(name)]
         if missing:
             raise RuntimeError(f"missing environment variables: {', '.join(missing)}")
-        return cls(**{name.lower(): os.environ[name].strip() for name in REQUIRED})
+        values = {name.lower(): os.environ[name].strip() for name in REQUIRED}
+        values["analyst_model"] = os.environ.get("ANALYST_MODEL", "").strip()
+        for name in ("ANALYST_RPM", "ANALYST_TPM"):
+            raw = os.environ.get(name, "").strip()
+            if raw:
+                if not raw.isdigit() or int(raw) < 1:
+                    raise RuntimeError(f"{name} must be a positive integer")
+                values[name.lower()] = int(raw)
+        return cls(**values)
