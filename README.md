@@ -138,3 +138,16 @@ On this machine Smart App Control is in enforce mode and blocks the unsigned nat
 ## Phase 5 and 6: Analyst and Evaluator
 
 `python -m api.main` also starts two background consumers. The Analyst writes criterion-linked evidence to `ledger_entries`. After a session completes, the Evaluator makes two independent `EVAL_MODEL` calls on Groq (needs `GROQ_API_KEY`; without it evaluate jobs wait in the queue), verifies every quote in Python and stores one advisory evaluation. Read it with `GET /v1/sessions/{id}` (recruiter token). No hiring decision is made automatically.
+
+## Phase 7: Web app
+
+`web/` is the Next.js (App Router, TypeScript, Tailwind) frontend. It is a client of the FastAPI API only.
+
+```powershell
+cd web
+npm install
+$env:NEXT_PUBLIC_API_URL = "http://localhost:8000"   # optional; this is the default
+npm run dev                                           # http://localhost:3000
+```
+
+Run the API with `python -m api.main` and keep `WEB_ORIGIN=http://localhost:3000` in `.env` (CORS and invite links). Recruiters sign in at `/` with the recruiter token (kept in `sessionStorage` only). Invites open `/lobby#<secret>`; the secret is moved to `sessionStorage` and removed from the address bar. Microphone, join token and LiveKit connection happen only after explicit consent.

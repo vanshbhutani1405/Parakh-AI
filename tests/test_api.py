@@ -265,7 +265,7 @@ class CandidateLookupTest(ApiCase):
         secret, _ = await self.invite()
         status, data, _ = await call(self.app, "GET", "/v1/candidate", self.bearer(secret))
         self.assertEqual(status, 200)
-        self.assertEqual(set(data), {"role", "duration_s", "disclosure_version", "disclosure", "status"})
+        self.assertEqual(set(data), {"role", "duration_s", "disclosure_version", "disclosure", "status", "deadline_at", "ended_at", "end_reason"})
         self.assertEqual((data["disclosure_version"], data["status"]), ("v1", "invited"))
         self.assertNotIn("plan", json.dumps(data))
 

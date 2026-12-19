@@ -339,6 +339,49 @@ class ReportRouteTests(Completed, ta.ApiCase):
         self.assertIsNone(data["decision"])
         self.assertFalse({"recommendation", "hire", "verdict"} & set(data) | {"recommendation", "hire", "verdict"} & set(ev))
 
+    async def test_decision_is_recruiter_only_completed_only_and_saved_as_given(self) -> None:
+        path = f"/v1/sessions/{self.sid}/decision"
+        status, _, _ = await ta.call(self.app, "PUT", path, {}, {"decision": "advance"})
+        self.assertEqual(status, 401)
+        # still invited: not completed yet
+        status, _, _ = await ta.call(self.app, "PUT", path, ta.RECRUITER, {"decision": "advance"})
+        self.assertEqual(status, 409)
+        await self.finish_interview()
+        for bad in ({"decision": "hire"}, {"decision": "advance", "extra": 1}, {}):
+            status, _, _ = await ta.call(self.app, "PUT", path, ta.RECRUITER, bad)
+            self.assertEqual(status, 422, bad)
+        async with self.db.connect() as conn:
+            before = dict((await conn.execute(select(sessions))).mappings().one())
+        status, data, _ = await ta.call(self.app, "PUT", path, ta.RECRUITER, {"decision": "advance"})
+        self.assertEqual((status, data["decision"]), (200, "advance"))
+        first = data["decided_at"]
+        _, again, _ = await ta.call(self.app, "PUT", path, ta.RECRUITER, {"decision": "advance"})
+        self.assertEqual(again["decided_at"], first)  # a repeat keeps the original time
+        _, report, _ = await ta.call(self.app, "GET", path.rsplit("/decision", 1)[0], ta.RECRUITER)
+        self.assertEqual(report["decision"], "advance")
+        async with self.db.connect() as conn:
+            after = dict((await conn.execute(select(sessions))).mappings().one())
+        for k in ("version", "snapshot", "owner", "deadline_at", "status"):
+            self.assertEqual(before[k], after[k], k)  # the API write never touches agent-owned state
+        status, _, _ = await ta.call(self.app, "PUT", f"/v1/sessions/{uuid.uuid4()}/decision", ta.RECRUITER, {"decision": "reject"})
+        self.assertEqual(status, 404)
+
+    async def test_nothing_in_the_system_sets_a_decision_automatically(self) -> None:
+        await self.finish_interview()
+        await self.evaluator(Fake(build)).run_once()
+        _, data, _ = await ta.call(self.app, "GET", f"/v1/sessions/{self.sid}", ta.RECRUITER)
+        self.assertEqual((data["evaluation"]["state"], data["decision"], data["decided_at"]), ("complete", None, None))
+
+    async def test_interview_detail_returns_the_plan_for_recruiters_only(self) -> None:
+        path = f"/v1/interviews/{self.interview_id}"
+        status, _, _ = await ta.call(self.app, "GET", path, {})
+        self.assertEqual(status, 401)
+        status, data, _ = await ta.call(self.app, "GET", path, ta.RECRUITER)
+        self.assertEqual((status, [c["id"] for c in data["plan"]["criteria"]]), (200, ["python", "caching", "testing"]))
+        self.assertEqual([s["id"] for s in data["sessions"]], [str(self.sid)])
+        status, _, _ = await ta.call(self.app, "GET", f"/v1/interviews/{uuid.uuid4()}", ta.RECRUITER)
+        self.assertEqual(status, 404)
+
     async def test_failed_evaluation_is_surfaced_for_review(self) -> None:
         await self.finish_interview()
         e = self.evaluator(Fake("not json"))

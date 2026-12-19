@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
-from typing import Annotated
+from typing import Annotated, Literal
 
 from api.auth import invite_hash, invite_session, new_invite_secret, require_recruiter
 from core import store
@@ -161,6 +161,42 @@ async def get_session_report(session_id: uuid.UUID, request: Request) -> dict:
     }
 
 
+@router.get("/interviews/{interview_id}", dependencies=[Depends(require_recruiter)])
+async def get_interview(interview_id: uuid.UUID, request: Request) -> dict:
+    """The saved plan (criteria, questions, anchors) and the interview's sessions."""
+    for i, sessions in await store.list_interviews(request.app.state.db):
+        if i.id == interview_id:
+            return {
+                "id": i.id,
+                "role": i.role,
+                "duration_s": i.duration_s,
+                "created_at": i.created_at,
+                "plan": i.plan.model_dump(mode="json"),
+                "prompt_version": i.prompt_version,
+                "live_model": i.live_model,
+                "sessions": [_session_view(s) for s in sessions],
+            }
+    raise HTTPException(status_code=404, detail="interview not found")
+
+
+class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["advance", "reject"]
+
+
+@router.put("/sessions/{session_id}/decision", dependencies=[Depends(require_recruiter)])
+async def save_decision(session_id: uuid.UUID, body: DecisionRequest, request: Request) -> dict:
+    """The recruiter's own decision. Nothing in the system sets it automatically."""
+    try:
+        s = await store.record_decision(request.app.state.db, session_id, body.decision, datetime.now(UTC))
+    except store.NotFound:
+        raise HTTPException(status_code=404, detail="session not found") from None
+    except store.InvalidState as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"decision": s.decision, "decided_at": s.decided_at}
+
+
 @router.post("/interviews/{interview_id}/invites", dependencies=[Depends(require_recruiter)])
 async def create_invite(interview_id: uuid.UUID, request: Request) -> dict:
     state = request.app.state
@@ -197,6 +233,9 @@ async def candidate_details(request: Request, session: SessionRecord = Depends(i
         "disclosure_version": request.app.state.settings.consent_version,
         "disclosure": DISCLOSURE,
         "status": session.status,
+        "deadline_at": session.deadline_at,
+        "ended_at": session.ended_at,
+        "end_reason": session.end_reason,
     }
 
 

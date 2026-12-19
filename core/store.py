@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from sqlalchemy.exc import IntegrityError
 
-from core.db import evaluations, events, interviews, jobs, ledger_entries, sessions
+from core.db import DECISIONS, evaluations, events, interviews, jobs, ledger_entries, sessions
 from core.plan import InterviewPlan
 
 EventKind = Literal["answer", "reply_planned", "playout", "session_started", "ownership", "session_ended"]
@@ -233,6 +233,25 @@ async def request_stop(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
         s = await _session(conn, session_id, lock=True)
         if s.status != "completed" and not s.stop_requested:
             await conn.execute(update(sessions).where(sessions.c.id == session_id).values(stop_requested=True))
+        return await _session(conn, session_id, lock=False)
+
+
+async def record_decision(
+    db: AsyncEngine, session_id: uuid.UUID, decision: str, at: datetime
+) -> SessionRecord:
+    """Save the recruiter's decision on a completed session. Only a person calls this.
+
+    A repeat of the same decision keeps its original time. Like the other API writes it never
+    touches `version` or `snapshot`.
+    """
+    if decision not in DECISIONS:
+        raise InvalidState(f"unknown decision {decision!r}")
+    async with db.begin() as conn:
+        s = await _session(conn, session_id, lock=True)
+        if s.status != "completed":
+            raise InvalidState("a decision can be saved only after the interview is completed")
+        if s.decision != decision:
+            await conn.execute(update(sessions).where(sessions.c.id == session_id).values(decision=decision, decided_at=at))
         return await _session(conn, session_id, lock=False)
 
 
