@@ -216,6 +216,7 @@ async def _run_interview(ctx: JobContext, session_id: uuid.UUID) -> None:
         db, session_id, owner=ctx.job.id, voice=LiveVoice(ctx, session), interviewer=_interviewer(session.llm)
     )
     agent.run = run
+    session.on("user_state_changed", lambda ev: run.on_user_state(ev.new_state))
     clock = asyncio.create_task(run.run_clock())
 
     async def stop_clock() -> None:

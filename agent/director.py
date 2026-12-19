@@ -24,9 +24,10 @@ CANDIDATE_QA_MIN_S = 60.0
 MAX_UTTERANCE_WORDS = 60
 
 GREETING_TEXT = (
-    "Hello, I am the AI interviewer for this technical screen. "
-    "Your answers will be reviewed by a person on the recruiting team. "
-    "Shall we begin?"
+    "Welcome. I'm your AI interviewer. "
+    "We'll begin with a few questions about your technical experience. "
+    "Take your time and answer as clearly as you can. "
+    "Are you ready to begin?"
 )
 CANDIDATE_QA_TEXT = "That covers my questions. Do you have any questions about the role?"
 CLOSING_TEXT = "Thank you for your time today. The recruiting team will follow up with you."

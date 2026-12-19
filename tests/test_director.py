@@ -99,6 +99,17 @@ class InitializationTest(unittest.TestCase):
         self.assertEqual(decision.speech.text, d.GREETING_TEXT)
         self.assertEqual(s.delivered_question_ids, ())
 
+    def test_greeting_text_is_the_approved_spoken_greeting_and_asks_if_ready(self) -> None:
+        self.assertEqual(
+            d.GREETING_TEXT,
+            "Welcome. I'm your AI interviewer. We'll begin with a few questions about your technical "
+            "experience. Take your time and answer as clearly as you can. Are you ready to begin?",
+        )
+        # The Director still waits for the candidate's reply, so the greeting must end with a question.
+        self.assertTrue(d.GREETING_TEXT.endswith("?"))
+        self.assertNotIn("Parakh", d.GREETING_TEXT)
+        self.assertEqual(d.start(make_plan(duration_s=600), T0).snapshot.phase, Phase.GREETING)
+
     def test_greeting_reply_delivers_first_core_question_with_allocation(self) -> None:
         session = Session()
         decision = session.to_first_question()

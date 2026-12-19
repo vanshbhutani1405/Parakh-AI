@@ -16,7 +16,12 @@
 </head>
 <body>
 <h1>Parakh voice harness</h1>
-<p>Local Phase 1 test page. Not the product UI.</p>
+<p>Local test page. Not the product UI.</p>
+<p>Leave both fields empty for the Phase 1 fixture interview. To test a persisted interview, paste the LiveKit URL and token returned by <code>POST /v1/candidate/join</code>.</p>
+<p>
+  <input id="lkUrl" placeholder="LiveKit URL (wss://...)" size="48" autocomplete="off"><br>
+  <input id="lkToken" type="password" placeholder="Room token from /v1/candidate/join" size="48" autocomplete="off">
+</p>
 <button id="connect">Connect and speak</button>
 <button id="end" disabled>End</button>
 <dl>
@@ -85,9 +90,19 @@ $("connect").onclick = async () => {
   $("connect").disabled = true;
   try {
     audioCtx = new AudioContext();
-    const res = await fetch("/session", { method: "POST" });
-    if (!res.ok) throw new Error(`session request failed: ${res.status}`);
-    const { url, token, room: name } = await res.json();
+    let url, token, name;
+    const pastedToken = $("lkToken").value.trim();
+    if (pastedToken) {
+      url = $("lkUrl").value.trim();
+      if (!url) throw new Error("enter the LiveKit URL with the token");
+      token = pastedToken;
+      $("lkToken").value = "";  // the token is single-use here and is not kept on the page
+      try { name = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).video.room; } catch { name = "from token"; }
+    } else {
+      const res = await fetch("/session", { method: "POST" });
+      if (!res.ok) throw new Error(`session request failed: ${res.status}`);
+      ({ url, token, room: name } = await res.json());
+    }
     $("room").textContent = name;
     room = new LK.Room();
     room.on(LK.RoomEvent.ConnectionStateChanged, (s) => { $("conn").textContent = s; });

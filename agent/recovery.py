@@ -19,6 +19,7 @@ an `Interviewer` callable, so it runs unchanged in tests.
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -46,8 +47,19 @@ STOP_POLL_TICKS = 4
 """The clock checks the persisted stop request every this many ticks (about two seconds)."""
 CUT_OFF_TEXT = "Sorry, I got cut off for a moment."
 REPEAT_ANSWER_TEXT = "Could you please repeat your last answer?"
+SILENCE_S = 5.0
+"""Candidate silence after a delivered question before each reminder stage."""
+REMINDER_TEXT = "Take your time. Would you like me to repeat the question?"
+POST_SPEECH_GRACE_S = 3.0
+"""After the candidate stops speaking, the silence count starts this much later, so a slow final
+transcript can commit the answer before any reminder (tunable)."""
+MAX_REMINDERS = 2
+"""Per question: the offer to repeat, then the repeat itself. Nothing after that."""
+REMINDER_MIN_LEFT_S = d.CLOSING_RESERVE_S + 10.0
+"""No reminder starts this close to the closing reserve (tunable)."""
+LISTENING_PHASES = (Phase.GREETING, Phase.QUESTIONS, Phase.CANDIDATE_QA)
 
-Trigger = Literal["start", "turn", "tick", "resume"]
+Trigger = Literal["start", "turn", "tick", "resume", "reminder"]
 
 
 class ReplyStatus(StrEnum):
@@ -299,7 +311,7 @@ def _replay_plan(plan: InterviewPlan, state: SessionState, e: EventRecord, answe
         if director.phase is not Phase.GREETING or director.last_committed_turn or rp.action is not None:
             raise InconsistentHistory(f"greeting planned at seq {e.seq} out of place")
         snapshot = director
-    elif rp.trigger == "resume":
+    elif rp.trigger in ("resume", "reminder"):
         if rp.turn_seq != director.last_committed_turn or rp.action is not None:
             raise InconsistentHistory(f"resume reply at seq {e.seq} does not match the state")
         snapshot = director
@@ -410,6 +422,16 @@ class InterviewRun:
         self._turn_lock = asyncio.Lock()
         self._write_lock = asyncio.Lock()
         self._playout: asyncio.Task[None] | None = None
+        self._awaiting = False
+        """A question was delivered and no answer has been committed since."""
+        self._quiet_since: float | None = None
+        """Clock time the candidate's silence started; None while the timer is not running."""
+        self._user_speaking = False
+        self._stage = 0
+        """Reminders spoken since the last committed answer."""
+        self._last_question: str | None = None
+        self._last_question_id: str | None = None
+        self._after_reminder = False
 
     @classmethod
     async def open(
@@ -454,6 +476,8 @@ class InterviewRun:
             if result.replayed and result.event.seq <= self.state.director.last_committed_turn:
                 return
             self.turns.append(Turn(speaker="candidate", text=text))
+            self._after_reminder = self._stage > 0
+            self._awaiting, self._quiet_since, self._stage = False, None, 0
             await self._reply(result.event.seq, turn_id)
 
     async def run_clock(self) -> None:
@@ -467,6 +491,7 @@ class InterviewRun:
                 return
             decision = d.on_tick(self.state.director, self.clock())
             if decision is None:
+                await self._maybe_remind()
                 continue
             if decision.end_now:
                 await self._finish(decision)
@@ -482,11 +507,90 @@ class InterviewRun:
                     return
                 await self._deliver(decision, "clock", "tick", now, None)
 
+    def on_user_state(self, state: str) -> None:
+        """The candidate started or stopped speaking. Speech cancels the silence timer at once.
+        When they stop, the timer restarts after a short grace for the pending transcript."""
+        if state == "speaking":
+            self._user_speaking = True
+            self._quiet_since = None
+        else:
+            self._user_speaking = False
+            if self._awaiting and not self._done():
+                self._quiet_since = self.clock() + POST_SPEECH_GRACE_S
+
     async def settled(self) -> None:
         """Wait until the current reply's playout is recorded."""
         await self._settle()
 
     # -- internals --
+
+    def _reminder_due(self) -> bool:
+        if self._done() or not self._awaiting or self._user_speaking or self._quiet_since is None:
+            return False
+        s = self.state.director
+        if self._stage >= MAX_REMINDERS or self._last_question is None:
+            return False
+        pending = self.state.pending_reply
+        if pending is not None and pending.status is ReplyStatus.PLANNED:
+            return False  # a reply is still being spoken
+        if s.phase not in LISTENING_PHASES:
+            return False
+        now = self.clock()
+        return now - self._quiet_since >= SILENCE_S and d.time_left(s, now) > REMINDER_MIN_LEFT_S
+
+    async def _maybe_remind(self) -> None:
+        """Offer to repeat the question, then repeat it once. A reminder is spoken output only:
+        the Director snapshot is unchanged, so no turn, probe, criterion or coverage moves."""
+        if not self._reminder_due():
+            return
+        async with self._turn_lock:
+            await self._settle()
+            if not self._reminder_due():
+                return
+            s = self.state.director
+            self._stage += 1
+            self._quiet_since = None
+            text, question_id = (REMINDER_TEXT, None) if self._stage == 1 else (self._last_question, self._last_question_id)
+            rp = ReplyPlan(
+                reply_id=uuid.uuid4().hex,
+                trigger="reminder",
+                turn_seq=s.last_committed_turn,
+                decided_at=self.clock(),
+                action=None,
+                question_id=question_id,
+                output=None,
+                coverage=s.coverage,
+            )
+            pending = PendingReply(reply_id=rp.reply_id, turn_seq=rp.turn_seq, question_id=question_id, status=ReplyStatus.PLANNED)
+            await self._speak("reminder", text, rp, SessionState(director=s, pending_reply=pending))
+
+    def _arm_silence(self, trigger: Trigger, question_id: str | None, spoken: str) -> None:
+        """A reply finished playing. If it ended on a question, start waiting for the answer."""
+        if self._done() or self.state.director.phase not in LISTENING_PHASES:
+            return
+        question = self._asked(spoken, question_id)
+        if question is None:
+            return
+        if trigger == "reminder":
+            if self._stage >= MAX_REMINDERS:
+                self._awaiting, self._quiet_since = False, None
+                return
+        else:
+            self._last_question, self._last_question_id = question, question_id
+        self._awaiting = True
+        self._quiet_since = None if self._user_speaking else self.clock()
+
+    def _asked(self, spoken: str, question_id: str | None) -> str | None:
+        """The question a finished reply left open: the exact plan question when the reply carried
+        one, the current core question when the reply ended on it, else a closing question sentence."""
+        if question_id is not None:
+            return self._question_text(question_id)
+        s = self.state.director
+        if s.phase is Phase.QUESTIONS:
+            core = self.plan.criteria[s.criterion_index].core_question
+            if spoken.rstrip().endswith(core):
+                return core
+        return last_question(spoken)
 
     async def _stop_requested(self) -> bool:
         try:
@@ -551,6 +655,7 @@ class InterviewRun:
         return d.CANDIDATE_QA_TEXT
 
     async def _reply(self, turn_seq: int, turn_id: str) -> None:
+        after_reminder, self._after_reminder = self._after_reminder, False
         record = await store.get_session(self.db, self.session_id)
         if record.stop_requested:
             await self._finish(d.stop(self.state.director, self.clock()))
@@ -559,6 +664,10 @@ class InterviewRun:
         output = await self._ask(render_interviewer_input(inp))
         if self._done():
             return
+        if after_reminder and (output is None or output.action is None):
+            # "Yes, please repeat" after a reminder: without a usable model reply, repeat the question
+            # instead of taking the scripted advance.
+            output = InterviewerOutput(action=Action.CLARIFY, utterance="")
         now = self.clock()
         decision = d.on_turn(self.state.director, self.plan, turn_seq, output, now)
         if decision.end_now:
@@ -606,9 +715,18 @@ class InterviewRun:
         """Persist the plan first; speak only if this agent still owns the session."""
         if await self._write(planned_event(turn_id, text, rp), state) is None or not text:
             return
-        self._playout = asyncio.create_task(self._track(rp.reply_id, turn_id, self.voice.speak(text)))
+        self._playout = asyncio.create_task(
+            self._track(rp.reply_id, turn_id, self.voice.speak(text), rp.trigger, rp.question_id)
+        )
 
-    async def _track(self, reply_id: str, turn_id: str, outcome: Awaitable[tuple[ReplyStatus, str]]) -> None:
+    async def _track(
+        self,
+        reply_id: str,
+        turn_id: str,
+        outcome: Awaitable[tuple[ReplyStatus, str]],
+        trigger: Trigger,
+        question_id: str | None,
+    ) -> None:
         try:
             status, spoken = await outcome
         except asyncio.CancelledError:
@@ -625,6 +743,8 @@ class InterviewRun:
             self.turns.append(Turn(speaker="interviewer", text=spoken))
         if closing:
             await self._finish(d.on_closing_spoken(self.state.director, self.plan, self.clock()))
+        elif status is ReplyStatus.DELIVERED:
+            self._arm_silence(trigger, question_id, spoken)
 
     async def _finish(self, decision: Decision) -> None:
         if self._ending or self.stopped:
@@ -666,6 +786,15 @@ class InterviewRun:
         self.stopped = True
         self.voice.cancel()
         self.voice.close()
+
+
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+def last_question(spoken: str) -> str | None:
+    """The final sentence of a spoken reply if it is a question, else None."""
+    sentences = [x.strip() for x in _SENTENCE_END.split(spoken.strip()) if x.strip()]
+    return sentences[-1] if sentences and sentences[-1].endswith("?") else None
 
 
 def _turn(e: EventRecord) -> Turn | None:

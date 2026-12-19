@@ -10,14 +10,17 @@ import asyncio
 import random
 import unittest
 from collections.abc import Awaitable
+from unittest import mock
 
 from sqlalchemy import update
 
 from agent import director as d
+from agent import recovery
 from agent.director import EndReason, Phase
 from agent.recovery import (
     CUT_OFF_TEXT,
     InconsistentHistory,
+    REMINDER_TEXT,
     InterviewRun,
     ReplyStatus,
     SessionState,
@@ -331,6 +334,221 @@ class RebuildTest(RunCase):
         late = ended.model_copy(update={"seq": ended.seq + 1, "event_key": "answer:late", "kind": "answer"})
         with self.assertRaises(InconsistentHistory):
             rebuild(self.plan, [*self.events, ended, late])
+
+
+class GatedVoice(FakeVoice):
+    """A voice whose next playouts stay open until their gate is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gates: list[asyncio.Event | None] = []
+
+    def speak(self, text: str) -> Awaitable[tuple[ReplyStatus, str]]:
+        self.said.append(text)
+        gate = self.gates.pop(0) if self.gates else None
+        status = self.outcomes.pop(0) if self.outcomes else ReplyStatus.DELIVERED
+
+        async def outcome() -> tuple[ReplyStatus, str]:
+            if gate is not None:
+                await gate.wait()
+            return status, text if status is ReplyStatus.DELIVERED else text[:12]
+
+        return outcome()
+
+
+QUESTION = "Tell me about python."
+
+
+class ReminderTest(RunCase):
+    async def question_run(self, *replies: str | Exception, voice: FakeVoice | None = None) -> InterviewRun:
+        """Greeting answered; the first core question has been delivered."""
+        run = await self.open(interviewer=ScriptedInterviewer(*replies), voice=voice)
+        await self.answer(run, "t1", "yes")
+        self.assertEqual(run.voice.said[-1], QUESTION)
+        return run
+
+    async def wait(self, run: InterviewRun, seconds: float) -> None:
+        self.clock.now += seconds
+        await run._maybe_remind()
+        await run.settled()
+
+    async def reminders(self) -> list[store.EventRecord]:
+        return [e for e in await self.history() if e.kind == "reply_planned" and e.payload["trigger"] == "reminder"]
+
+    async def test_reminder_comes_after_five_seconds_of_silence_and_changes_no_interview_state(self) -> None:
+        run = await self.question_run()
+        before, answers = run.state.director, len(run.turns)
+        await self.wait(run, 4.9)
+        self.assertEqual(len(run.voice.said), 2)
+        await self.wait(run, 0.2)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+        self.assertEqual(run.state.director, before)
+        self.assertIsNone(run.state.pending_reply)
+        self.assertEqual(len(run.turns), answers + 1)  # the interviewer line only, no candidate turn
+        history = await self.history()
+        self.assertEqual([e.kind for e in history[-2:]], ["reply_planned", "playout"])
+        plan = history[-2].payload
+        self.assertEqual((plan["trigger"], plan["action"], plan["question_id"]), ("reminder", None, None))
+        self.assertEqual([e.kind for e in history].count("answer"), 1)
+        await self.assert_rebuild_matches()
+
+    async def test_second_reminder_repeats_the_question_once_and_then_stops(self) -> None:
+        run = await self.question_run()
+        before = run.state.director
+        await self.wait(run, 5.1)
+        await self.wait(run, 5.1)
+        self.assertEqual(run.voice.said[-2:], [REMINDER_TEXT, QUESTION])
+        self.assertEqual((await self.reminders())[-1].payload["question_id"], "python:core")
+        spoken = len(run.voice.said)
+        for _ in range(5):
+            await self.wait(run, 60)
+        self.assertEqual(len(run.voice.said), spoken)
+        self.assertEqual(len(await self.reminders()), 2)
+        self.assertEqual(run.state.director, before)
+        await self.assert_rebuild_matches()
+
+    async def test_greeting_gets_the_same_two_stage_reminder(self) -> None:
+        run = await self.open()
+        await self.wait(run, 5.1)
+        await self.wait(run, 5.1)
+        self.assertEqual(run.voice.said[1:], [REMINDER_TEXT, "Are you ready to begin?"])
+        self.assertEqual(run.state.director.phase, Phase.GREETING)
+
+    async def test_speech_cancels_the_timer_and_silence_after_it_restarts_the_count(self) -> None:
+        run = await self.question_run()
+        await self.wait(run, 4.0)
+        run.on_user_state("speaking")
+        await self.wait(run, 30)
+        self.assertEqual(len(run.voice.said), 2)
+        run.on_user_state("listening")
+        await self.wait(run, 7.9)  # 3 s grace for the transcript, then 5 s of silence
+        self.assertEqual(len(run.voice.said), 2)
+        await self.wait(run, 0.2)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+
+    async def test_post_speech_grace_makes_the_reminder_about_eight_seconds_after_speech_ends(self) -> None:
+        # Without candidate speech the reminder stays at five seconds (see the first reminder test above).
+        run = await self.question_run()
+        run.on_user_state("speaking")
+        run.on_user_state("listening")
+        await self.wait(run, 5.1)  # five seconds after speech is no longer enough
+        self.assertEqual(len(run.voice.said), 2)
+        await self.wait(run, 2.9)  # now about eight seconds after speech ended
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+
+    async def test_transcript_committed_during_the_grace_period_prevents_the_reminder(self) -> None:
+        run = await self.question_run()
+        run.on_user_state("speaking")
+        run.on_user_state("listening")
+        await self.wait(run, 2.0)  # still inside the grace period
+        await self.answer(run, "t2", "a slow answer", after_s=1.0)  # the final transcript commits
+        self.assertEqual(run.voice.said[-1], "Thanks. Tell me about caching.")
+        await self.wait(run, 4.0)
+        self.assertNotIn(REMINDER_TEXT, run.voice.said)
+        await self.wait(run, 1.2)  # the next question's own five seconds
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+
+    async def test_no_timer_while_the_interviewer_is_speaking(self) -> None:
+        voice, gate = GatedVoice(), asyncio.Event()
+        voice.gates = [None, gate]
+        run = await self.open(interviewer=ScriptedInterviewer(), voice=voice)
+        self.clock.now += 10
+        await run.on_answer("t1", "yes")  # the question starts playing and stays open
+        self.clock.now += 60
+        await run._maybe_remind()
+        self.assertEqual(voice.said, [d.GREETING_TEXT, QUESTION])
+        gate.set()
+        await run.settled()
+        await self.wait(run, 4.9)  # counted from the end of the question, not from before it
+        self.assertEqual(len(voice.said), 2)
+        await self.wait(run, 0.2)
+        self.assertEqual(voice.said[-1], REMINDER_TEXT)
+
+    async def test_committed_answer_clears_the_timer_and_the_next_question_starts_fresh(self) -> None:
+        run = await self.question_run("advance: Thanks.")
+        await self.wait(run, 5.1)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+        await self.answer(run, "t2", "an answer")  # reply: the next core question
+        self.assertEqual(run.voice.said[-1], "Thanks. Tell me about caching.")
+        spoken = len(run.voice.said)
+        await self.wait(run, 3)
+        self.assertEqual(len(run.voice.said), spoken)
+        await self.wait(run, 2.1)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+
+    async def yes_after_reminder(self, model_reply: str | Exception) -> None:
+        run = await self.question_run("advance: Ok.", model_reply)
+        await self.wait(run, 5.1)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+        await self.answer(run, "t2", "yes please repeat")
+        s = run.state.director
+        self.assertEqual(run.voice.said[-1], QUESTION)
+        self.assertEqual((s.criterion_index, s.delivered_question_ids, s.probe_counts), (0, ("python:core",), {}))
+        await self.assert_rebuild_matches()
+
+    async def test_yes_after_a_reminder_repeats_the_question_when_the_model_times_out(self) -> None:
+        await self.yes_after_reminder(TimeoutError())
+
+    async def test_yes_after_a_reminder_repeats_the_question_when_the_model_reply_is_unusable(self) -> None:
+        await self.yes_after_reminder("hmm let me think")
+
+    async def test_no_reminder_this_close_to_the_closing_reserve(self) -> None:
+        run = await self.question_run()
+        self.clock.now = T0 + 600 - 35
+        await run._maybe_remind()
+        await run.settled()
+        self.assertEqual(len(run.voice.said), 2)
+
+    async def test_interrupted_reminder_cannot_loop(self) -> None:
+        voice = FakeVoice()
+        run = await self.question_run(voice=voice)
+        voice.outcomes.append(ReplyStatus.INTERRUPTED)
+        await self.wait(run, 5.1)
+        self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+        self.assertIsNotNone(run.state.pending_reply)
+        run.on_user_state("speaking")
+        run.on_user_state("listening")
+        await self.wait(run, 8.1)  # 3 s grace + 5 s of silence
+        self.assertEqual(run.voice.said[-1], QUESTION)
+        spoken = len(run.voice.said)
+        for _ in range(4):
+            run.on_user_state("speaking")
+            run.on_user_state("listening")
+            await self.wait(run, 30)
+        self.assertEqual(len(run.voice.said), spoken)
+        self.assertEqual(len(await self.reminders()), 2)
+
+    async def test_reminder_with_uncertain_delivery_is_confirmed_after_a_restart_without_progressing(self) -> None:
+        voice = FakeVoice()
+        run = await self.question_run(voice=voice)
+        before = run.state.director
+        voice.outcomes.append(ReplyStatus.UNKNOWN)
+        await self.wait(run, 5.1)
+        replacement = await self.open("agent-b")
+        self.assertEqual(replacement.voice.said, [f"{CUT_OFF_TEXT} {QUESTION}"])
+        after = restore(await store.get_session(self.db, self.sid)).director
+        self.assertEqual((after.criterion_index, after.delivered_question_ids, after.probe_counts, after.last_committed_turn),
+                         (before.criterion_index, before.delivered_question_ids, before.probe_counts, before.last_committed_turn))
+        await self.assert_rebuild_matches()
+
+    async def test_run_clock_drives_the_reminder(self) -> None:
+        run = await self.question_run()
+        self.clock.now += 6
+        with mock.patch.object(recovery, "CLOCK_INTERVAL_S", 0.01):
+            task = asyncio.create_task(run.run_clock())
+            for _ in range(200):
+                await asyncio.sleep(0.01)
+                if run.voice.said[-1] == REMINDER_TEXT:
+                    break
+            self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
+            await store.request_stop(self.db, self.sid)  # let the clock loop end on its own
+            await asyncio.wait_for(task, 5)
+        self.assertEqual((await store.get_session(self.db, self.sid)).end_reason, "stopped")
+
+    def test_last_question_is_the_final_sentence_only_when_it_asks(self) -> None:
+        self.assertEqual(recovery.last_question("Thanks. How did you measure that?"), "How did you measure that?")
+        self.assertIsNone(recovery.last_question("Thanks. That makes sense."))
+        self.assertIsNone(recovery.last_question(""))
 
 
 if __name__ == "__main__":
