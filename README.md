@@ -46,6 +46,8 @@ Offline unit tests:
 .\venv\Scripts\python.exe -m unittest tests.test_director tests.test_sentence_tts -v
 ```
 
+`core/prompts.py` holds the interviewer contract: fixed instructions, plus the per-turn input that `director.interviewer_input` builds (role facts, current question, `listen_for`, last six turns, allowed actions, time left, probes left, latest coverage; never anchors). `agent/worker.py` still uses its Phase 1 fixture prompt until the Director is wired in.
+
 Values set by the spec: 30 s closing reserve, one probe per criterion, at least 60 s per criterion plus 45 s for opening and closing, 3 to 6 criteria, 5 to 30 minutes. Values chosen here, because the spec gives none: `PROBE_MIN_S = 30`, `CANDIDATE_QA_MIN_S = 60` and `MAX_UTTERANCE_WORDS = 60`.
 
 ## Engineering notes

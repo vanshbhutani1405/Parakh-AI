@@ -13,6 +13,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict, Field
 
 from core.plan import PROBE_CAP, InterviewPlan
+from core.prompts import RECENT_TURNS, InterviewerInput, Turn
 
 CLOSING_RESERVE_S = 30.0
 """Reserved at the end of the interview for the closing (spec)."""
@@ -72,7 +73,12 @@ class CriterionCoverage(BaseModel):
 
 
 class Snapshot(BaseModel):
-    """Everything the Director needs to resume. Serializable for persistence in Phase 3."""
+    """Director state: everything needed to decide the next step. Serializable.
+
+    Phase 3 persistence owns the rest of the spec's snapshot: the pending reply (reply ID,
+    planned versus spoken text, delivery status), event sequence, version and owner. Here a
+    question counts as delivered once it is issued, and probes are spent once, at decision time.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -132,6 +138,7 @@ _PREFIX = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _MARKUP = re.compile(r"[*_#`~>|\[\]{}<\\]|^\s*[-\u2022]\s", re.MULTILINE)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
 _ALLOWED_SYMBOLS = set("'\u2019\u2018\"\u201c\u201d-\u2013\u2014.,?!;:() ")
 
 
@@ -161,6 +168,12 @@ def utterance_problems(action: Action, text: str) -> list[str]:
         problems.append("question not allowed; Python inserts the question")
     elif questions > 1:
         problems.append("more than one question")
+    # Shape: one acknowledgement sentence, then at most one question, which comes last.
+    sentences = [x for x in _SENTENCE_END.split(text.strip()) if x.strip()]
+    if sum(1 for x in sentences if not x.rstrip().endswith("?")) > 1:
+        problems.append("more than one acknowledgement sentence")
+    if questions == 1 and not text.rstrip().endswith("?"):
+        problems.append("question must come last")
     return problems
 
 
@@ -250,6 +263,24 @@ def _refusal(s: Snapshot, plan: InterviewPlan, action: Action, now: float) -> st
     if s.phase is Phase.QUESTIONS and criterion_time_left(s, now) <= 0:
         return "criterion time allocation exhausted"
     return f"{action} not allowed in phase {s.phase}"
+
+
+def interviewer_input(s: Snapshot, plan: InterviewPlan, turns: tuple[Turn, ...], now: float) -> InterviewerInput:
+    """The interviewer's per-turn input. Never includes scoring anchors."""
+    criterion = plan.criteria[s.criterion_index] if s.phase is Phase.QUESTIONS else None
+    known = s.coverage.get(criterion.id) if criterion else None
+    return InterviewerInput(
+        role=plan.role,
+        jd_facts=plan.jd_facts,
+        current_question=criterion.core_question if criterion else None,
+        listen_for=criterion.listen_for if criterion else (),
+        recent_turns=turns[-RECENT_TURNS:],
+        allowed_actions=tuple(a.value for a in Action if a in allowed_actions(s, plan, now)),
+        time_left_s=int(time_left(s, now)),
+        probes_left=probes_left(s, plan),
+        coverage=known.coverage if known else None,
+        missing=known.missing if known else (),
+    )
 
 
 # --- transitions -------------------------------------------------------------------------
@@ -360,7 +391,9 @@ def _fallback(s: Snapshot, plan: InterviewPlan, proposed: Action | None, now: fl
     """The scripted choice when the proposal is missing or not allowed."""
     if s.phase is Phase.CANDIDATE_QA:
         return Action.CLOSE
-    if proposed is None and probe_refusal(s, plan, now) is None:
+    # A scripted probe needs a specific missing detail from analysis; no model is there to find one.
+    known = s.coverage.get(plan.criteria[s.criterion_index].id)
+    if proposed is None and known is not None and known.missing and probe_refusal(s, plan, now) is None:
         return Action.PROBE
     return Action.ADVANCE
 
