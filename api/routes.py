@@ -1,0 +1,196 @@
+"""`/v1` routes: recruiter (interviews, invites) and candidate (details, join, end)."""
+
+import logging
+import uuid
+from datetime import UTC, datetime, timedelta
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from typing import Annotated
+
+from api.auth import invite_hash, invite_session, new_invite_secret, require_recruiter
+from core import store
+from core.plan import (
+    MAX_CRITERIA,
+    MAX_DURATION_S,
+    MIN_CRITERIA,
+    MIN_CRITERION_S,
+    MIN_DURATION_S,
+    OPENING_CLOSING_S,
+)
+from core.planner import PLANNER_PROMPT_VERSION, PlanError, make_plan
+from core.store import SessionRecord
+
+logger = logging.getLogger("parakh.api")
+
+INVITE_TTL = timedelta(days=7)
+LOBBY_PATH = "/lobby"
+
+DISCLOSURE = (
+    "You will be interviewed by an AI interviewer, not a person.",
+    "Your speech is processed live: Gnani converts speech to text and text to speech, and LiveKit carries "
+    "the real-time audio and runs the interview model.",
+    "The interview model is provided through LiveKit. After the interview, Groq evaluates the transcript.",
+    "The transcript is stored with Supabase. This application stores no audio.",
+    "The transcript is kept for review by the recruiting team. A person makes every hiring decision.",
+)
+
+router = APIRouter(prefix="/v1")
+
+Name = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class CreateInterview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    role: Name
+    jd: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=20000)]
+    criteria: list[Name] = Field(min_length=MIN_CRITERIA, max_length=MAX_CRITERIA)
+    duration_s: int = Field(ge=MIN_DURATION_S, le=MAX_DURATION_S)
+
+    @model_validator(mode="after")
+    def _budget(self) -> "CreateInterview":
+        required = MIN_CRITERION_S * len(self.criteria) + OPENING_CLOSING_S
+        if self.duration_s < required:
+            raise ValueError(f"duration must be at least {required} seconds for {len(self.criteria)} criteria")
+        return self
+
+
+class JoinRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    consent: bool
+    policy_version: str
+
+
+def _session_view(s: SessionRecord) -> dict:
+    return {
+        "id": s.id,
+        "status": s.status,
+        "expires_at": s.expires_at,
+        "consent_at": s.consent_at,
+        "started_at": s.started_at,
+        "deadline_at": s.deadline_at,
+        "ended_at": s.ended_at,
+        "end_reason": s.end_reason,
+    }
+
+
+# --- recruiter ---------------------------------------------------------------------------
+
+
+@router.post("/interviews", dependencies=[Depends(require_recruiter)])
+async def create_interview(body: CreateInterview, request: Request) -> dict:
+    state = request.app.state
+    try:
+        plan = await make_plan(state.generate, body.role, body.jd, body.criteria, body.duration_s)
+    except PlanError:
+        raise HTTPException(status_code=502, detail="the planner could not produce a valid plan") from None
+    interview_id = await store.create_interview(
+        state.db, plan, body.jd, PLANNER_PROMPT_VERSION, state.settings.live_model
+    )
+    return {
+        "id": interview_id,
+        "plan": plan.model_dump(mode="json"),
+        "prompt_version": PLANNER_PROMPT_VERSION,
+        "live_model": state.settings.live_model,
+    }
+
+
+@router.get("/interviews", dependencies=[Depends(require_recruiter)])
+async def list_interviews(request: Request) -> list[dict]:
+    rows = await store.list_interviews(request.app.state.db)
+    return [
+        {
+            "id": i.id,
+            "role": i.role,
+            "duration_s": i.duration_s,
+            "criteria": [c.name for c in i.plan.criteria],
+            "created_at": i.created_at,
+            "sessions": [_session_view(s) for s in sessions],
+        }
+        for i, sessions in rows
+    ]
+
+
+@router.post("/interviews/{interview_id}/invites", dependencies=[Depends(require_recruiter)])
+async def create_invite(interview_id: uuid.UUID, request: Request) -> dict:
+    state = request.app.state
+    try:
+        await store.get_interview(state.db, interview_id)
+    except store.NotFound:
+        raise HTTPException(status_code=404, detail="interview not found") from None
+    secret = new_invite_secret()
+    expires_at = datetime.now(UTC) + INVITE_TTL
+    session = await store.create_session(state.db, interview_id, invite_hash(secret), expires_at)
+    # The secret travels in the URL fragment, so it never reaches a server log. It is shown once.
+    return {
+        "session_id": session.id,
+        "url": f"{state.settings.web_origin.rstrip('/')}{LOBBY_PATH}#{secret}",
+        "expires_at": session.expires_at,
+    }
+
+
+# --- candidate ---------------------------------------------------------------------------
+
+
+def _require_unexpired(session: SessionRecord) -> None:
+    if session.expires_at <= datetime.now(UTC):
+        raise HTTPException(status_code=410, detail="this invite has expired")
+
+
+@router.get("/candidate")
+async def candidate_details(request: Request, session: SessionRecord = Depends(invite_session)) -> dict:
+    _require_unexpired(session)
+    interview = await store.get_interview(request.app.state.db, session.interview_id)
+    return {
+        "role": interview.role,
+        "duration_s": interview.duration_s,
+        "disclosure_version": request.app.state.settings.consent_version,
+        "disclosure": DISCLOSURE,
+        "status": session.status,
+    }
+
+
+@router.post("/candidate/join")
+async def candidate_join(
+    body: JoinRequest, request: Request, session: SessionRecord = Depends(invite_session)
+) -> dict:
+    state = request.app.state
+    _require_unexpired(session)
+    if session.status == "completed" or session.stop_requested:
+        raise HTTPException(status_code=409, detail="this interview has ended")
+    if not body.consent:
+        raise HTTPException(status_code=403, detail="consent is required to join")
+    if body.policy_version != state.settings.consent_version:
+        raise HTTPException(status_code=409, detail="the disclosure version has changed; review it again")
+
+    # Consent is committed before any room, dispatch or token exists.
+    try:
+        session = await store.record_consent(state.db, session.id, body.policy_version, datetime.now(UTC))
+    except store.SessionCompleted:
+        raise HTTPException(status_code=409, detail="this interview has ended") from None
+
+    identity = f"candidate-{session.id.hex}"
+    try:
+        await state.gateway.ensure_dispatch(session.room, session.id)
+        token = state.gateway.token(session.room, identity)
+    except Exception as exc:
+        logger.error("join_livekit_failed error=%s", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="the interview service is unavailable; try again") from None
+    return {
+        "url": state.settings.livekit_url,
+        "token": token,
+        "room": session.room,
+        "identity": identity,
+        "session_id": session.id,
+        "status": session.status,
+        "deadline_at": session.deadline_at,
+    }
+
+
+@router.post("/candidate/end")
+async def candidate_end(request: Request, session: SessionRecord = Depends(invite_session)) -> dict:
+    """Persist the stop request. The agent polls it and finalizes. Repeats are safe."""
+    updated = await store.request_stop(request.app.state.db, session.id)
+    return {"status": updated.status, "stop_requested": updated.stop_requested or updated.status == "completed"}

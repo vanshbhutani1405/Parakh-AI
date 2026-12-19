@@ -204,6 +204,14 @@ class TerminationTest(RunCase):
         self.assertNotIn("late", [e.turn_id for e in await self.history()])
         await self.assert_rebuild_matches()
 
+    async def test_clock_polls_persisted_stop_request_during_silence(self) -> None:
+        run = await self.open()
+        await store.request_stop(self.db, self.sid)
+        await asyncio.wait_for(run.run_clock(), 10)
+        record = await store.get_session(self.db, self.sid)
+        self.assertEqual((record.status, record.end_reason), ("completed", "stopped"))
+        self.assertGreaterEqual(run.voice.cancelled, 1)
+
     async def test_closing_reserve_then_completion(self) -> None:
         run = await self.open()
         for i in range(4):

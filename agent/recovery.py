@@ -42,6 +42,8 @@ DEADLINE_TOLERANCE_S = 0.001
 INTERVIEWER_TIMEOUT_S = 8.0
 """Interviewer model budget per turn; past it the Director uses the scripted fallback (tunable)."""
 CLOCK_INTERVAL_S = 0.5
+STOP_POLL_TICKS = 4
+"""The clock checks the persisted stop request every this many ticks (about two seconds)."""
 CUT_OFF_TEXT = "Sorry, I got cut off for a moment."
 REPEAT_ANSWER_TEXT = "Could you please repeat your last answer?"
 
@@ -455,9 +457,14 @@ class InterviewRun:
             await self._reply(result.event.seq, turn_id)
 
     async def run_clock(self) -> None:
-        """Deadline timer, independent of turns and model calls."""
+        """Deadline timer, independent of turns and model calls. Also polls the persisted stop request."""
+        ticks = 0
         while not self._done():
             await asyncio.sleep(CLOCK_INTERVAL_S)
+            ticks += 1
+            if ticks % STOP_POLL_TICKS == 0 and await self._stop_requested():
+                await self._finish(d.stop(self.state.director, self.clock()))
+                return
             decision = d.on_tick(self.state.director, self.clock())
             if decision is None:
                 continue
@@ -480,6 +487,13 @@ class InterviewRun:
         await self._settle()
 
     # -- internals --
+
+    async def _stop_requested(self) -> bool:
+        try:
+            return (await store.get_session(self.db, self.session_id)).stop_requested
+        except Exception as exc:
+            logger.warning("stop_poll_failed error=%s", type(exc).__name__)
+            return False
 
     def _done(self) -> bool:
         return self.stopped or self._ending

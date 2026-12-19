@@ -1,0 +1,402 @@
+"""API tests: recruiter auth, planner, invites, consent-gated join, end.
+
+The app runs in-process over ASGI with the real routes and store on the per-test database from
+tests/test_store.py (temporary SQLite by default). LiveKit and the planner model are fakes; no
+network, provider or microphone is involved.
+
+Run:  python -m unittest tests.test_api -v
+"""
+
+import json
+import os
+import unittest
+import uuid
+from datetime import UTC, datetime, timedelta
+
+for _name, _value in {
+    "DATABASE_URL": "postgresql+psycopg://unused/unused",
+    "LIVEKIT_URL": "wss://example.livekit.cloud",
+    "LIVEKIT_API_KEY": "test-key",
+    "LIVEKIT_API_SECRET": "test-secret-test-secret-test-secret",
+    "LIVE_MODEL": "test/live-model",
+    "AGENT_NAME": "test-agent",
+    "WEB_ORIGIN": "http://localhost:3000",
+    "RECRUITER_TOKEN": "recruiter-secret-for-tests",
+    "CONSENT_VERSION": "v1",
+}.items():
+    os.environ.setdefault(_name, _value)
+
+from livekit import api as lk_api  # noqa: E402
+from sqlalchemy import select, update  # noqa: E402
+
+from api.auth import invite_hash  # noqa: E402
+from api.dispatch import LiveKitGateway  # noqa: E402
+from api.main import create_app  # noqa: E402
+from core import store  # noqa: E402
+from core.db import sessions  # noqa: E402
+from core.planner import PlanError, criterion_ids  # noqa: E402
+from core.settings import Settings  # noqa: E402
+from tests import test_store as ts  # noqa: E402
+
+SETTINGS = Settings(
+    database_url="x",
+    livekit_url="wss://example.livekit.cloud",
+    livekit_api_key="test-key",
+    livekit_api_secret="test-secret-test-secret-test-secret",
+    live_model="test/live-model",
+    agent_name="test-agent",
+    web_origin="http://localhost:3000",
+    recruiter_token="recruiter-secret-for-tests",
+    consent_version="v1",
+)
+RECRUITER = {"Authorization": f"Bearer {SETTINGS.recruiter_token}"}
+CRITERIA = ["API design", "Caching", "Testing"]
+
+
+def plan_json(n: int = 3) -> str:
+    return json.dumps(
+        {
+            "jd_facts": ["The team builds backend services in Python."],
+            "criteria": [
+                {
+                    "core_question": f"Tell me about a time you worked on topic {i}.",
+                    "listen_for": ["a concrete decision", "a measurement"],
+                    "anchors": [f"anchor {k}" for k in range(1, 6)],
+                    "fallback_probes": ["What exactly did you do?", "How did you measure it?"],
+                }
+                for i in range(n)
+            ],
+        }
+    )
+
+
+class FakeGenerate:
+    def __init__(self, *replies: str) -> None:
+        self.replies = list(replies)
+        self.calls = 0
+
+    async def __call__(self, instructions: str, request: str) -> str:
+        self.calls += 1
+        return self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+
+
+class FakeGateway:
+    """Records dispatches and checks, at call time, that consent was already committed."""
+
+    def __init__(self, db) -> None:
+        self.db = db
+        self.dispatched: list[tuple[str, uuid.UUID]] = []
+        self.consent_seen: list[bool] = []
+        self.tokens: list[tuple[str, str]] = []
+        self.fail = False
+
+    async def ensure_dispatch(self, room: str, session_id: uuid.UUID) -> None:
+        self.consent_seen.append((await store.get_session(self.db, session_id)).consent_at is not None)
+        if self.fail:
+            raise RuntimeError("livekit down")
+        self.dispatched.append((room, session_id))
+
+    def token(self, room: str, identity: str) -> str:
+        self.tokens.append((room, identity))
+        return f"token-for-{identity}"
+
+
+async def call(app, method: str, path: str, headers: dict | None = None, body: dict | None = None):
+    raw = json.dumps(body).encode() if body is not None else b""
+    hdrs = {"content-type": "application/json", "host": "test", **(headers or {})}
+    scope = {
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": method,
+        "path": path, "raw_path": path.encode(), "query_string": b"", "scheme": "http",
+        "server": ("test", 80), "client": ("test", 1),
+        "headers": [(k.lower().encode(), v.encode()) for k, v in hdrs.items()],
+    }
+    sent = False
+
+    async def receive():
+        nonlocal sent
+        if not sent:
+            sent = True
+            return {"type": "http.request", "body": raw, "more_body": False}
+        return {"type": "http.disconnect"}
+
+    out: list[dict] = []
+
+    async def send(message):
+        out.append(message)
+
+    await app(scope, receive, send)
+    start = next(m for m in out if m["type"] == "http.response.start")
+    payload = b"".join(m.get("body", b"") for m in out if m["type"] == "http.response.body")
+    try:
+        data = json.loads(payload) if payload else None
+    except ValueError:
+        data = payload.decode()
+    return start["status"], data, {k.decode().lower(): v.decode() for k, v in start["headers"]}
+
+
+class ApiCase(ts.StoreCase):
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.generate = FakeGenerate(plan_json())
+        self.gateway = FakeGateway(self.db)
+        self.app = create_app(SETTINGS, db=self.db, gateway=self.gateway, generate=self.generate)
+        self.lifespan = self.app.router.lifespan_context(self.app)
+        await self.lifespan.__aenter__()
+
+    async def asyncTearDown(self) -> None:
+        await self.lifespan.__aexit__(None, None, None)
+        await super().asyncTearDown()
+
+    async def invite(self, expires_in: timedelta = timedelta(days=1)) -> tuple[str, uuid.UUID]:
+        secret = f"secret-{uuid.uuid4().hex}"
+        record = await store.create_session(
+            self.db, self.interview_id, invite_hash(secret), datetime.now(UTC) + expires_in
+        )
+        return secret, record.id
+
+    @staticmethod
+    def bearer(secret: str) -> dict:
+        return {"Authorization": f"Bearer {secret}"}
+
+    async def row(self, session_id: uuid.UUID):
+        async with self.db.connect() as conn:
+            return (await conn.execute(select(sessions).where(sessions.c.id == session_id))).mappings().one()
+
+    async def join(self, secret: str, consent: bool = True, version: str = "v1"):
+        return await call(
+            self.app, "POST", "/v1/candidate/join", self.bearer(secret), {"consent": consent, "policy_version": version}
+        )
+
+
+class RecruiterAuthTest(ApiCase):
+    async def test_missing_wrong_and_malformed_tokens_are_rejected(self) -> None:
+        for headers in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": SETTINGS.recruiter_token},
+                        {"Authorization": f"Basic {SETTINGS.recruiter_token}"}):
+            status, _, _ = await call(self.app, "GET", "/v1/interviews", headers)
+            self.assertEqual(status, 401, headers)
+        status, _, _ = await call(
+            self.app, "POST", "/v1/interviews", {}, {"role": "r", "jd": "j", "criteria": CRITERIA, "duration_s": 900}
+        )
+        self.assertEqual(status, 401)
+        self.assertEqual(self.generate.calls, 0)
+
+    async def test_correct_token_is_accepted(self) -> None:
+        status, data, _ = await call(self.app, "GET", "/v1/interviews", RECRUITER)
+        self.assertEqual(status, 200)
+        self.assertEqual([i["id"] for i in data], [str(self.interview_id)])
+
+    async def test_recruiter_token_does_not_open_candidate_routes(self) -> None:
+        status, _, _ = await call(self.app, "GET", "/v1/candidate", RECRUITER)
+        self.assertEqual(status, 401)
+
+    async def test_cors_allows_only_the_web_origin(self) -> None:
+        ok = await call(self.app, "OPTIONS", "/v1/interviews",
+                        {"Origin": "http://localhost:3000", "Access-Control-Request-Method": "GET",
+                         "Access-Control-Request-Headers": "authorization"})
+        self.assertEqual(ok[2].get("access-control-allow-origin"), "http://localhost:3000")
+        bad = await call(self.app, "OPTIONS", "/v1/interviews",
+                         {"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"})
+        self.assertNotIn("access-control-allow-origin", bad[2])
+
+
+class PlannerTest(ApiCase):
+    BODY = {"role": "Backend engineer", "jd": "We build services.", "criteria": CRITERIA, "duration_s": 900}
+
+    async def test_creates_validated_plan_with_stable_ids_and_recruiter_names(self) -> None:
+        status, data, _ = await call(self.app, "POST", "/v1/interviews", RECRUITER, self.BODY)
+        self.assertEqual(status, 200)
+        self.assertEqual([c["id"] for c in data["plan"]["criteria"]], ["api-design", "caching", "testing"])
+        self.assertEqual([c["name"] for c in data["plan"]["criteria"]], CRITERIA)
+        stored = await store.get_interview(self.db, uuid.UUID(data["id"]))
+        self.assertEqual(stored.plan.duration_s, 900)
+        self.assertEqual(stored.live_model, "test/live-model")
+
+    async def test_malformed_output_is_retried_once(self) -> None:
+        self.generate.replies = ["sorry, here is some prose", plan_json()]
+        status, _, _ = await call(self.app, "POST", "/v1/interviews", RECRUITER, self.BODY)
+        self.assertEqual((status, self.generate.calls), (200, 2))
+
+    async def test_two_malformed_outputs_fail_and_store_nothing(self) -> None:
+        self.generate.replies = [plan_json(2)]
+        status, _, _ = await call(self.app, "POST", "/v1/interviews", RECRUITER, self.BODY)
+        self.assertEqual((status, self.generate.calls), (502, 2))
+        _, data, _ = await call(self.app, "GET", "/v1/interviews", RECRUITER)
+        self.assertEqual(len(data), 1)
+
+    async def test_invalid_requests_never_reach_the_model(self) -> None:
+        for patch in ({"duration_s": 200}, {"duration_s": 2000}, {"criteria": CRITERIA[:2]},
+                      {"criteria": [f"c{i}" for i in range(7)]}, {"duration_s": 5 * 60, "criteria": [f"c{i}" for i in range(6)]},
+                      {"extra": 1}, {"jd": ""}):
+            status, _, _ = await call(self.app, "POST", "/v1/interviews", RECRUITER, {**self.BODY, **patch})
+            self.assertEqual(status, 422, patch)
+        self.assertEqual(self.generate.calls, 0)
+
+    def test_ids_are_unique_and_schema_valid(self) -> None:
+        self.assertEqual(criterion_ids(["Caching", "caching", "Système Design!!", "!!!"]),
+                         ["caching", "caching-2", "syst-me-design", "criterion"])
+
+    async def test_plan_error_type_is_exported(self) -> None:
+        self.assertTrue(issubclass(PlanError, Exception))
+
+
+class InviteTest(ApiCase):
+    async def test_invite_stores_only_the_hash_and_returns_the_url_once(self) -> None:
+        status, data, _ = await call(self.app, "POST", f"/v1/interviews/{self.interview_id}/invites", RECRUITER)
+        self.assertEqual(status, 200)
+        base, _, secret = data["url"].partition("#")
+        self.assertEqual(base, "http://localhost:3000/lobby")
+        self.assertGreaterEqual(len(secret), 43)  # 256 bits, base64url
+        row = await self.row(uuid.UUID(data["session_id"]))
+        self.assertEqual(row["invite_hash"], invite_hash(secret))
+        self.assertNotIn(secret, json.dumps({k: str(v) for k, v in row.items()}))
+        _, listing, _ = await call(self.app, "GET", "/v1/interviews", RECRUITER)
+        self.assertNotIn(secret, json.dumps(listing))
+
+    async def test_invites_are_unique_and_unknown_interview_is_404(self) -> None:
+        urls = {(await call(self.app, "POST", f"/v1/interviews/{self.interview_id}/invites", RECRUITER))[1]["url"]
+                for _ in range(3)}
+        self.assertEqual(len(urls), 3)
+        status, _, _ = await call(self.app, "POST", f"/v1/interviews/{uuid.uuid4()}/invites", RECRUITER)
+        self.assertEqual(status, 404)
+
+
+class CandidateLookupTest(ApiCase):
+    async def test_valid_invite_returns_public_fields_only(self) -> None:
+        secret, _ = await self.invite()
+        status, data, _ = await call(self.app, "GET", "/v1/candidate", self.bearer(secret))
+        self.assertEqual(status, 200)
+        self.assertEqual(set(data), {"role", "duration_s", "disclosure_version", "disclosure", "status"})
+        self.assertEqual((data["disclosure_version"], data["status"]), ("v1", "invited"))
+        self.assertNotIn("plan", json.dumps(data))
+
+    async def test_unknown_missing_and_expired_invites(self) -> None:
+        self.assertEqual((await call(self.app, "GET", "/v1/candidate", self.bearer("nope")))[0], 401)
+        self.assertEqual((await call(self.app, "GET", "/v1/candidate"))[0], 401)
+        secret, _ = await self.invite(expires_in=timedelta(seconds=-1))
+        self.assertEqual((await call(self.app, "GET", "/v1/candidate", self.bearer(secret)))[0], 410)
+
+
+class JoinTest(ApiCase):
+    async def assert_nothing_issued(self, session_id: uuid.UUID) -> None:
+        self.assertEqual((self.gateway.dispatched, self.gateway.tokens), ([], []))
+
+    async def test_declined_consent_gets_no_token_dispatch_or_consent_record(self) -> None:
+        secret, sid = await self.invite()
+        status, data, _ = await self.join(secret, consent=False)
+        self.assertEqual(status, 403)
+        self.assertNotIn("token", json.dumps(data))
+        await self.assert_nothing_issued(sid)
+        self.assertIsNone((await self.row(sid))["consent_at"])
+
+    async def test_stale_policy_version_is_refused(self) -> None:
+        secret, sid = await self.invite()
+        self.assertEqual((await self.join(secret, version="v0"))[0], 409)
+        await self.assert_nothing_issued(sid)
+        self.assertIsNone((await self.row(sid))["policy_version"])
+
+    async def test_invalid_expired_and_completed_invites_get_nothing(self) -> None:
+        self.assertEqual((await self.join("nope"))[0], 401)
+        secret, sid = await self.invite(expires_in=timedelta(seconds=-1))
+        self.assertEqual((await self.join(secret))[0], 410)
+        secret, sid = await self.invite()
+        async with self.db.begin() as conn:
+            await conn.execute(update(sessions).where(sessions.c.id == sid).values(
+                status="completed", started_at=datetime.now(UTC), deadline_at=datetime.now(UTC),
+                ended_at=datetime.now(UTC)))
+        self.assertEqual((await self.join(secret))[0], 409)
+        await self.assert_nothing_issued(sid)
+
+    async def test_consent_is_committed_before_dispatch_and_token(self) -> None:
+        secret, sid = await self.invite()
+        status, data, _ = await self.join(secret)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.gateway.consent_seen, [True])
+        row = await self.row(sid)
+        self.assertEqual((row["policy_version"], row["consent_at"] is not None), ("v1", True))
+        self.assertEqual(self.gateway.dispatched, [(row["room"], sid)])
+        self.assertEqual(data["identity"], f"candidate-{sid.hex}")
+        self.assertEqual((data["room"], data["deadline_at"]), (row["room"], None))
+        self.assertEqual(data["url"], SETTINGS.livekit_url)
+
+    async def test_livekit_failure_returns_502_without_a_token_but_keeps_consent(self) -> None:
+        secret, sid = await self.invite()
+        self.gateway.fail = True
+        status, data, _ = await self.join(secret)
+        self.assertEqual(status, 502)
+        self.assertNotIn("token", json.dumps(data))
+        self.assertIsNotNone((await self.row(sid))["consent_at"])
+        self.assertEqual(self.gateway.tokens, [])
+
+    async def test_repeat_join_keeps_identity_consent_time_and_started_deadline(self) -> None:
+        secret, sid = await self.invite()
+        first = (await self.join(secret))[1]
+        consent_at = (await self.row(sid))["consent_at"]
+        # The agent claims the session and starts the clock.
+        claimed = await store.claim_ownership(self.db, sid, "agent-a")
+        state, _ = ts.SessionState(director=ts.d.start(self.plan, ts.T0).snapshot), None
+        await store.start_session(
+            self.db, sid, "agent-a", claimed.version, state,
+            ts.to_datetime(ts.T0), ts.to_datetime(state.director.deadline_at),
+        )
+        before = await self.row(sid)
+        second = (await self.join(secret))[1]
+        third = (await self.join(secret))[1]
+        after = await self.row(sid)
+        self.assertEqual((second["identity"], third["identity"]), (first["identity"], first["identity"]))
+        self.assertEqual(second["deadline_at"], third["deadline_at"])
+        self.assertEqual(datetime.fromisoformat(second["deadline_at"]), ts.to_datetime(state.director.deadline_at))
+        self.assertEqual(after["consent_at"], consent_at)
+        self.assertEqual((after["version"], after["snapshot"], after["owner"], after["epoch"]),
+                         (before["version"], before["snapshot"], before["owner"], before["epoch"]))
+
+    async def test_join_after_stop_request_is_refused(self) -> None:
+        secret, sid = await self.invite()
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((await self.join(secret))[0], 409)
+        await self.assert_nothing_issued(sid)
+
+
+class TokenTest(unittest.TestCase):
+    def test_token_is_room_scoped_mic_only_and_short_lived(self) -> None:
+        token = LiveKitGateway(SETTINGS).token("room-1", "candidate-abc")
+        claims = lk_api.TokenVerifier(SETTINGS.livekit_api_key, SETTINGS.livekit_api_secret).verify(token)
+        self.assertEqual(claims.identity, "candidate-abc")
+        self.assertEqual((claims.video.room, claims.video.room_join), ("room-1", True))
+        self.assertEqual(list(claims.video.can_publish_sources), ["microphone"])
+        self.assertFalse(claims.video.room_admin)
+        self.assertFalse(claims.video.room_create)
+        import jwt
+
+        exp = jwt.decode(token, options={"verify_signature": False})["exp"]
+        self.assertLessEqual(exp - datetime.now(UTC).timestamp(), 15 * 60 + 5)
+
+
+class EndTest(ApiCase):
+    async def test_end_persists_stop_without_touching_agent_state(self) -> None:
+        secret, sid = await self.invite()
+        await self.join(secret)
+        before = await self.row(sid)
+        first = await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        again = await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((first[0], again[0]), (200, 200))
+        self.assertEqual(first[1], again[1])
+        self.assertTrue(first[1]["stop_requested"])
+        after = await self.row(sid)
+        self.assertTrue(after["stop_requested"])
+        self.assertEqual((after["version"], after["snapshot"], after["owner"]),
+                         (before["version"], before["snapshot"], before["owner"]))
+
+    async def test_end_rejects_unknown_invites_and_reports_completed_sessions(self) -> None:
+        self.assertEqual((await call(self.app, "POST", "/v1/candidate/end", self.bearer("nope")))[0], 401)
+        secret, sid = await self.invite()
+        async with self.db.begin() as conn:
+            await conn.execute(update(sessions).where(sessions.c.id == sid).values(
+                status="completed", started_at=datetime.now(UTC), deadline_at=datetime.now(UTC),
+                ended_at=datetime.now(UTC)))
+        status, data, _ = await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((status, data["status"]), (200, "completed"))
+        self.assertFalse((await self.row(sid))["stop_requested"])
+
+
+if __name__ == "__main__":
+    unittest.main()

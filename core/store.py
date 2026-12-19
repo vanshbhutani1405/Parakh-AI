@@ -61,6 +61,7 @@ class InterviewRecord(BaseModel):
     plan: InterviewPlan
     prompt_version: str
     live_model: str
+    created_at: datetime
 
 
 class SessionRecord(BaseModel):
@@ -71,6 +72,8 @@ class SessionRecord(BaseModel):
     status: str
     room: str
     expires_at: datetime
+    consent_at: datetime | None
+    policy_version: str | None
     started_at: datetime | None
     deadline_at: datetime | None
     snapshot: dict[str, Any] | None
@@ -142,7 +145,35 @@ async def get_interview(db: AsyncEngine, interview_id: uuid.UUID) -> InterviewRe
         plan=InterviewPlan.model_validate(row["plan_json"]),
         prompt_version=row["prompt_version"],
         live_model=row["live_model"],
+        created_at=row["created_at"],
     )
+
+
+async def list_interviews(db: AsyncEngine) -> list[tuple[InterviewRecord, list[SessionRecord]]]:
+    """Every interview, newest first, with its sessions in creation order."""
+    async with db.connect() as conn:
+        interview_rows = (await conn.execute(select(interviews).order_by(interviews.c.created_at.desc()))).mappings().all()
+        session_rows = (await conn.execute(select(sessions).order_by(sessions.c.created_at))).mappings().all()
+    by_interview: dict[uuid.UUID, list[SessionRecord]] = {}
+    for r in session_rows:
+        by_interview.setdefault(r["interview_id"], []).append(
+            SessionRecord.model_validate({k: r[k] for k in SessionRecord.model_fields})
+        )
+    return [
+        (
+            InterviewRecord(
+                id=r["id"],
+                role=r["role"],
+                duration_s=r["duration_s"],
+                plan=InterviewPlan.model_validate(r["plan_json"]),
+                prompt_version=r["prompt_version"],
+                live_model=r["live_model"],
+                created_at=r["created_at"],
+            ),
+            by_interview.get(r["id"], []),
+        )
+        for r in interview_rows
+    ]
 
 
 async def create_session(
@@ -164,6 +195,40 @@ async def create_session(
 
 async def get_session(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
     async with db.connect() as conn:
+        return await _session(conn, session_id, lock=False)
+
+
+async def get_session_by_invite(db: AsyncEngine, invite_hash: str) -> SessionRecord:
+    async with db.connect() as conn:
+        row = (await conn.execute(select(sessions).where(sessions.c.invite_hash == invite_hash))).mappings().first()
+    if row is None:
+        raise NotFound("invite")
+    return SessionRecord.model_validate({k: row[k] for k in SessionRecord.model_fields})
+
+
+# API-side session writes. They never touch `version` or `snapshot`, which belong to the agent
+# owner: bumping the version would make the running agent fail its next write and stop.
+
+
+async def record_consent(db: AsyncEngine, session_id: uuid.UUID, policy_version: str, at: datetime) -> SessionRecord:
+    """Persist acceptance of a policy version. A repeat with the same version keeps the original time."""
+    async with db.begin() as conn:
+        s = await _session(conn, session_id, lock=True)
+        if s.status == "completed":
+            raise SessionCompleted(f"session {session_id} is completed")
+        if s.consent_at is None or s.policy_version != policy_version:
+            await conn.execute(
+                update(sessions).where(sessions.c.id == session_id).values(consent_at=at, policy_version=policy_version)
+            )
+        return await _session(conn, session_id, lock=False)
+
+
+async def request_stop(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
+    """Persist an early-stop request. The owning agent finalizes the session. Repeats are safe."""
+    async with db.begin() as conn:
+        s = await _session(conn, session_id, lock=True)
+        if s.status != "completed" and not s.stop_requested:
+            await conn.execute(update(sessions).where(sessions.c.id == session_id).values(stop_requested=True))
         return await _session(conn, session_id, lock=False)
 
 

@@ -43,6 +43,10 @@ STT_LANGUAGE = "en-IN"
 STT_MIN_SILENCE_MS = 700
 STT_VAD_THRESHOLD = 0.6
 """Gnani server-side VAD threshold. The spec tunes it between 0.5 and 0.7."""
+ENDPOINTING_MIN_DELAY_S = 1.0
+"""Silence before a turn commits (SDK default 0.5). A thinking pause shorter than this stays one
+answer instead of becoming a second turn that interrupts the reply. Every reply starts this much
+later than the minimum, so keep it as low as candidates' pauses allow."""
 
 
 def require_env() -> dict[str, str]:
@@ -138,6 +142,7 @@ def build_session(env: dict[str, str], vad: silero.VAD, keyterms: list[str]) -> 
         vad=vad,
         turn_handling={
             "turn_detection": inference.TurnDetector(),
+            "endpointing": {"min_delay": ENDPOINTING_MIN_DELAY_S},
             "preemptive_generation": {"enabled": False},
         },
     )

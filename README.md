@@ -92,6 +92,26 @@ The persistence tests run the real store code on a temporary SQLite database. Wi
 - **SQLAlchemy:** the Windows venv uses SQLAlchemy's official pure-Python wheel of the same version (`pip install --force-reinstall --no-deps --only-binary=:all: --platform any sqlalchemy==2.1.10`). A plain `pip install -r requirements.lock` on Windows brings the blocked build back.
 - **psycopg:** it cannot load on Windows at all. Run migrations and Postgres tests from Linux or WSL, or in deployment.
 
+## Phase 4 API
+
+`api/` is the FastAPI service (`/v1`): recruiter routes (create interview, list, create invite) and candidate routes (details, join, end). Recruiter routes need `Authorization: Bearer $RECRUITER_TOKEN`; candidate routes take the invite secret from the URL fragment as the bearer. `core/planner.py` turns role, JD, criteria and duration into a validated plan through the live model.
+
+Run locally. On Windows use the module entry, because Uvicorn's CLI builds its own event loop and ignores the selector policy psycopg needs. On Linux or Render use the plain command from the spec.
+
+```powershell
+.\.venv\Scripts\python.exe -m api.main
+```
+
+```powershell
+uvicorn api.main:app --host 0.0.0.0 --port $PORT
+```
+
+Tests (in-process, SQLite, fake LiveKit and planner):
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_api -v
+```
+
 ## Engineering notes
 
 ### Sentence-level Timbre synthesis (livekit-agents 1.9.6, livekit-plugins-gnani 1.9.6)
