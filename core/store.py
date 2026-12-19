@@ -250,7 +250,11 @@ async def complete_session(
     """Freeze the session and enqueue `evaluate:{session_id}` atomically."""
     return await _write(
         db, session_id, owner, expected_version,
-        NewEvent(event_key="session_ended", kind="session_ended", payload={"end_reason": end_reason}),
+        NewEvent(
+            event_key="session_ended",
+            kind="session_ended",
+            payload={"end_reason": end_reason, "ended_at": ended_at.isoformat()},
+        ),
         snapshot, _require_active,
         {"status": "completed", "ended_at": ended_at, "end_reason": end_reason},
     )

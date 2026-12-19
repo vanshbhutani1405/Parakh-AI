@@ -77,6 +77,17 @@ Run the tests:
 
 The persistence tests run the real store code on a temporary SQLite database. With `TEST_DATABASE_URL` set to a disposable Postgres database, they run in a throwaway schema there, including a row-lock concurrency test. Never point it at production.
 
+**Agent wiring:**
+- A dispatch whose metadata is a session ID runs the persisted interview (`InterviewRun` in `agent/recovery.py`).
+- A dispatch without metadata runs the Phase 1 fixture interview, unchanged.
+- A session needs an interview and session row first. Phase 4 creates these, along with the dispatch.
+
+`rebuild()` reconstructs session state from the event history. The agent uses it when the stored snapshot is unusable.
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_recovery tests.test_store tests.test_director tests.test_sentence_tts -v
+```
+
 **Windows note:** Smart App Control blocks the compiled modules of SQLAlchemy and psycopg.
 - **SQLAlchemy:** the Windows venv uses SQLAlchemy's official pure-Python wheel of the same version (`pip install --force-reinstall --no-deps --only-binary=:all: --platform any sqlalchemy==2.1.10`). A plain `pip install -r requirements.lock` on Windows brings the blocked build back.
 - **psycopg:** it cannot load on Windows at all. Run migrations and Postgres tests from Linux or WSL, or in deployment.

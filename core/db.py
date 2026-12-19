@@ -24,6 +24,7 @@ from sqlalchemy import (
     TypeDecorator,
     UniqueConstraint,
     Uuid,
+    false,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -106,7 +107,7 @@ sessions = Table(
     Column("version", Integer, nullable=False, server_default="0"),
     Column("owner", Text),
     Column("epoch", Integer, nullable=False, server_default="0"),
-    Column("stop_requested", Boolean, nullable=False, server_default="false"),
+    Column("stop_requested", Boolean, nullable=False, server_default=false()),
     Column("ended_at", UTCDateTime),
     Column("end_reason", Text),
     Column("decision", Text),

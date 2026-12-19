@@ -30,6 +30,7 @@ from agent.director import Action, InterviewerOutput, Phase
 from agent.recovery import (
     ReplyStatus,
     RestoreError,
+    ReplyPlan,
     Resume,
     SessionState,
     answer_event,
@@ -95,15 +96,19 @@ class StoreCase(unittest.IsolatedAsyncioTestCase):
                    delivered: ReplyStatus = ReplyStatus.DELIVERED) -> tuple[SessionState, int]:
         """One full turn as the agent will write it: answer, planned reply, playout."""
         answer = await store.append_event(self.db, self.sid, owner, version, answer_event(turn_id, "my answer"), state)
-        decision = d.on_turn(
-            state.director, self.plan, answer.event.seq,
-            InterviewerOutput(action=Action.ADVANCE, utterance="Thanks."), T0 + 10 * answer.event.seq,
-        )
+        output = InterviewerOutput(action=Action.ADVANCE, utterance="Thanks.")
+        decided_at = T0 + 10 * answer.event.seq
+        decision = d.on_turn(state.director, self.plan, answer.event.seq, output, decided_at)
         reply_id = f"r-{turn_id}"
+        rp = ReplyPlan(
+            reply_id=reply_id, trigger="turn", turn_seq=answer.event.seq, decided_at=decided_at,
+            action=decision.action, question_id=decision.speech.question_id, output=output,
+            coverage=state.director.coverage,
+        )
         state = plan_reply(state, decision, reply_id)
         planned = await store.append_event(
             self.db, self.sid, owner, answer.version,
-            planned_event(reply_id, turn_id, "Thanks. Tell me about caching.", decision), state,
+            planned_event(turn_id, "Thanks. Tell me about caching.", rp), state,
         )
         state = record_playout(state, reply_id, delivered)
         played = await store.append_event(
@@ -178,6 +183,7 @@ class SchemaTest(StoreCase):
         self.assertEqual(record.duration_s, 600)
         self.assertTrue(self.session.room.startswith("parakh-"))
         self.assertEqual((self.session.status, self.session.version, self.session.epoch), ("invited", 0, 0))
+        self.assertFalse(self.session.stop_requested)
 
 
 class EventOrderTest(StoreCase):

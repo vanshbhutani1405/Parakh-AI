@@ -53,7 +53,7 @@ def upgrade() -> None:
         sa.Column("version", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("owner", sa.Text()),
         sa.Column("epoch", sa.Integer(), nullable=False, server_default="0"),
-        sa.Column("stop_requested", sa.Boolean(), nullable=False, server_default="false"),
+        sa.Column("stop_requested", sa.Boolean(), nullable=False, server_default=sa.false()),
         _ts("ended_at"),
         sa.Column("end_reason", sa.Text()),
         sa.Column("decision", sa.Text()),

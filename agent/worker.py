@@ -1,18 +1,28 @@
-"""Phase 1 voice agent entrypoint: a fixed fixture interview over LiveKit.
+"""Voice agent entrypoint.
+
+A dispatch whose metadata is a session ID runs that persisted interview: the agent takes
+ownership, starts or restores the Director, and persists every turn (agent/recovery.py).
+A dispatch without metadata runs the Phase 1 fixture interview, unchanged.
 
 Run locally:  python -m agent.worker dev
 """
 
+import asyncio
 import logging
 import time
+import uuid
 
 from dotenv import load_dotenv
-from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli
-from livekit.agents.llm import ChatMessage
-from livekit.agents.voice import events, room_io
+from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli, llm
+from livekit.agents.llm import ChatMessage, StopResponse
+from livekit.agents.voice import SpeechHandle, events, room_io
 from livekit.plugins import silero
 
+from agent.recovery import InterviewRun, ReplyStatus
 from agent.voice import TimedAgent, build_session, require_env
+from core import store
+from core.db import make_engine
+from core.prompts import INTERVIEWER_INSTRUCTIONS
 
 load_dotenv()
 logger = logging.getLogger("parakh.worker")
@@ -101,8 +111,120 @@ def _log_session_events(session: AgentSession) -> None:
     session.on("error", error)
 
 
+MAX_KEYTERMS = 200
+
+
+class InterviewAgent(TimedAgent):
+    """Hands each finished candidate turn to the InterviewRun. The SDK's automatic reply is
+    suppressed, so the Director-validated reply is the only reply path."""
+
+    def __init__(self) -> None:
+        super().__init__(instructions=INTERVIEWER_INSTRUCTIONS)
+        self.run: InterviewRun | None = None
+
+    async def on_user_turn_completed(self, turn_ctx: llm.ChatContext, new_message: ChatMessage) -> None:
+        text = (new_message.text_content or "").strip()
+        if self.run is not None and text:
+            await self.run.on_answer(new_message.id, text)
+        raise StopResponse()
+
+
+class LiveVoice:
+    """The InterviewRun's view of LiveKit: speak, cancel, close."""
+
+    def __init__(self, ctx: JobContext, session: AgentSession) -> None:
+        self.ctx = ctx
+        self.session = session
+
+    def speak(self, text: str) -> asyncio.Future:
+        handle = self.session.say(text, allow_interruptions=True)
+        return asyncio.ensure_future(self._outcome(handle, text))
+
+    @staticmethod
+    async def _outcome(handle: SpeechHandle, text: str) -> tuple[ReplyStatus, str]:
+        await handle
+        spoken = " ".join(
+            item.text_content or ""
+            for item in handle.chat_items
+            if isinstance(item, ChatMessage) and item.role == "assistant"
+        ).strip()
+        if handle.exception() is not None:
+            return ReplyStatus.UNKNOWN, spoken
+        if handle.interrupted:
+            return ReplyStatus.INTERRUPTED, spoken
+        return ReplyStatus.DELIVERED, spoken or text
+
+    def cancel(self) -> None:
+        try:
+            self.session.interrupt(force=True)
+        except RuntimeError:
+            pass
+
+    def close(self) -> None:
+        self.session.shutdown(drain=False)
+        self.ctx.shutdown("interview ended")
+
+
+def _interviewer(live_llm: llm.LLM):
+    async def ask(instructions: str, rendered: str) -> str:
+        chat_ctx = llm.ChatContext.empty()
+        chat_ctx.add_message(role="system", content=instructions)
+        chat_ctx.add_message(role="user", content=rendered)
+        parts: list[str] = []
+        async with live_llm.chat(chat_ctx=chat_ctx) as stream:
+            async for chunk in stream:
+                if chunk.delta is not None and chunk.delta.content:
+                    parts.append(chunk.delta.content)
+        return "".join(parts)
+
+    return ask
+
+
+def _session_id(metadata: str) -> uuid.UUID | None:
+    """Dispatch metadata carries the session ID only."""
+    return uuid.UUID(metadata.strip()) if metadata and metadata.strip() else None
+
+
 @server.rtc_session(agent_name=env["AGENT_NAME"])
 async def entrypoint(ctx: JobContext) -> None:
+    session_id = _session_id(ctx.job.metadata)
+    if session_id is None:
+        await _run_fixture(ctx)
+    else:
+        await _run_interview(ctx, session_id)
+
+
+async def _run_interview(ctx: JobContext, session_id: uuid.UUID) -> None:
+    db = make_engine()
+    ctx.add_shutdown_callback(db.dispose)
+    interview = await store.get_interview(db, (await store.get_session(db, session_id)).interview_id)
+    keyterms = list(dict.fromkeys(t for c in interview.plan.criteria for t in (c.name, *c.listen_for)))
+    await ctx.connect()
+    participant = await ctx.wait_for_participant()
+    logger.info("candidate_joined kind=%s session=%s", participant.kind, session_id)
+
+    session = build_session(env, ctx.proc.userdata["vad"], keyterms[:MAX_KEYTERMS])
+    _log_session_events(session)
+    agent = InterviewAgent()
+    await session.start(
+        agent=agent,
+        room=ctx.room,
+        room_options=room_io.RoomOptions(participant_identity=participant.identity),
+        record=False,
+    )
+    run = await InterviewRun.open(
+        db, session_id, owner=ctx.job.id, voice=LiveVoice(ctx, session), interviewer=_interviewer(session.llm)
+    )
+    agent.run = run
+    clock = asyncio.create_task(run.run_clock())
+
+    async def stop_clock() -> None:
+        clock.cancel()
+
+    ctx.add_shutdown_callback(stop_clock)
+
+
+async def _run_fixture(ctx: JobContext) -> None:
     await ctx.connect()
     participant = await ctx.wait_for_participant()
     logger.info("candidate_joined kind=%s", participant.kind)
