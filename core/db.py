@@ -5,7 +5,9 @@ timestamps, JSONB for validated structured fields. Tables never live in `public`
 Supabase Data API exposes to browsers.
 """
 
+import asyncio
 import os
+import sys
 from datetime import UTC, datetime
 
 from sqlalchemy import (
@@ -29,6 +31,11 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
+
+if sys.platform == "win32":
+    # psycopg's async mode cannot run on Windows' default ProactorEventLoop. Every process that
+    # reaches the database imports this module before it creates its event loop.
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 SCHEMA = "parakh"
 
