@@ -38,6 +38,16 @@ Offline unit tests:
 .\venv\Scripts\python.exe -m unittest tests.test_sentence_tts -v
 ```
 
+## Phase 2 Director
+
+`agent/director.py` is a deterministic interview state machine. It uses pure functions over a frozen `Snapshot`, the immutable `core.plan.InterviewPlan` and a caller-supplied `now`. It calls no model, LiveKit, HTTP or database. The interviewer LLM only proposes an action prefix and an utterance; the Director validates both and decides what is said.
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_director tests.test_sentence_tts -v
+```
+
+Values set by the spec: 30 s closing reserve, one probe per criterion, at least 60 s per criterion plus 45 s for opening and closing, 3 to 6 criteria, 5 to 30 minutes. Values chosen here, because the spec gives none: `PROBE_MIN_S = 30`, `CANDIDATE_QA_MIN_S = 60` and `MAX_UTTERANCE_WORDS = 60`.
+
 ## Engineering notes
 
 ### Sentence-level Timbre synthesis (livekit-agents 1.9.6, livekit-plugins-gnani 1.9.6)
