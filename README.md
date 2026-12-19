@@ -137,7 +137,7 @@ On this machine Smart App Control is in enforce mode and blocks the unsigned nat
 
 ## Phase 5 and 6: Analyst and Evaluator
 
-`python -m api.main` also starts two background consumers. The Analyst writes criterion-linked evidence to `ledger_entries`. After a session completes, the Evaluator makes two independent `EVAL_MODEL` calls on Groq (needs `GROQ_API_KEY`; without it evaluate jobs wait in the queue), verifies every quote in Python and stores one advisory evaluation. Read it with `GET /v1/sessions/{id}` (recruiter token). No hiring decision is made automatically.
+`python -m api.main` also starts two background consumers. The Analyst writes criterion-linked evidence to `ledger_entries`. After a session completes, the Evaluator makes **one** `EVAL_MODEL` call on Groq (MVP: single-pass, no longer cross-checked by an independent second pass; needs `GROQ_API_KEY`; without it evaluate jobs wait in the queue), verifies every quote, speaker and claim type in Python and stores one advisory evaluation. A score that fails verification is left unresolved for human review. A failed job can be returned to the queue with `python -m api.requeue <session_id> [--apply]` (dry run by default). Read it with `GET /v1/sessions/{id}` (recruiter token). No hiring decision is made automatically.
 
 ## Phase 7: Web app
 

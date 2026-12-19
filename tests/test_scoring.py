@@ -172,6 +172,22 @@ class ReconcileTests(unittest.TestCase):
         self.assertTrue(all(r["status"] == "unassessed" for r in report["criteria"]))
 
 
+class SinglePassTests(unittest.TestCase):
+    def test_empty_report_is_single_pass_and_unscored(self) -> None:
+        r = scoring.empty_report(PLAN, "no_candidate_answers")
+        self.assertEqual(r["method"], "single_pass")
+        self.assertTrue(all(c["pass_scores"] == [None] and len(c["rationales"]) == 1 for c in r["criteria"]))
+
+    def test_single_report_statuses(self) -> None:
+        ok = scoring.Verified(4, "r", [], [])
+        voided = scoring.Verified(None, "r", [], ["invalid_quote"])
+        none = scoring.Verified(None, "r", [], ["no_score"])
+        report = scoring.build_single_report(PLAN, dict(zip((c.id for c in PLAN.criteria), (ok, voided, none))))
+        self.assertEqual([c["status"] for c in report["criteria"]], ["assessed", "unresolved", "unassessed"])
+        self.assertIn("verification_failed", report["criteria"][1]["flags"])
+        self.assertEqual((report["method"], report["score"], report["coverage"]), ("single_pass", 80.0, round(1 / 3, 4)))
+
+
 class RequestTests(unittest.TestCase):
     def test_request_carries_only_rubric_and_transcript_as_json(self) -> None:
         request = scoring.render_request(PLAN, TURNS)

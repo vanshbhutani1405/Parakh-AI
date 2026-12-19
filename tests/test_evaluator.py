@@ -19,7 +19,7 @@ from sqlalchemy import func, insert, select
 from agent import director as d
 from agent.recovery import ReplyStatus, SessionState, answer_event, playout_event, to_datetime
 from api import jobs
-from api.evaluator import Evaluator, error_details
+from api.evaluator import Evaluator, error_details, parse_duration, rate_limit_delay, requeue_failed
 from core import scoring, store
 from core.db import evaluations, events, jobs as jobs_table, ledger_entries, sessions
 from tests import test_api as ta
@@ -110,25 +110,23 @@ class EvaluatorCase(Completed, ts.StoreCase):
 
 
 class FlowTests(EvaluatorCase):
-    async def test_completion_runs_two_independent_identical_calls_and_persists_one_verified_evaluation(self) -> None:
+    async def test_completion_makes_one_call_and_persists_one_verified_evaluation(self) -> None:
         await self.finish_interview()
-        fake = Fake(lambda r: build(r, (4, 4, None), rationale="FIRST-PASS"), lambda r: build(r, (4, 5, None), rationale="SECOND-PASS"))
+        fake = Fake(lambda r: build(r, (4, 5, None), rationale="ONLY-PASS"))
         self.assertTrue(await self.evaluator(fake).run_once())
-        self.assertEqual(fake.calls, 2)
-        a, b = fake.requests
-        self.assertEqual(a, b)  # same completed interview, byte for byte
-        self.assertNotIn("FIRST-PASS", b)
-        self.assertNotIn("SECOND-PASS", a)
+        self.assertEqual(fake.calls, 1)
         row = await self.evaluation()
         self.assertEqual((row["model"], row["prompt_version"], row["rubric_version"]), ("test/eval-model", scoring.EVAL_PROMPT_VERSION, scoring.rubric_version(self.plan)))
-        self.assertEqual(len(row["runs_json"]["passes"]), 2)
+        self.assertEqual(len(row["runs_json"]["passes"]), 1)
         report = row["verified_report"]
+        self.assertEqual(report["method"], "single_pass")
         by = {c["criterion_id"]: c for c in report["criteria"]}
-        self.assertEqual((by["python"]["status"], by["python"]["score"]), ("assessed", 4.0))
-        self.assertEqual((by["caching"]["score"], "score_mismatch" in by["caching"]["flags"]), (4.5, True))
+        self.assertEqual((by["python"]["status"], by["python"]["score"], by["python"]["pass_scores"]), ("assessed", 4.0, [4]))
+        self.assertEqual((by["caching"]["status"], by["caching"]["score"]), ("assessed", 5.0))
         self.assertEqual((by["testing"]["status"], by["testing"]["score"]), ("unassessed", None))
+        self.assertEqual(by["python"]["rationales"], ["ONLY-PASS"])
         self.assertEqual(report["coverage"], round(2 / 3, 4))
-        self.assertEqual(row["score"], 85.0)  # 100 * (4 + 4.5) / (5 * 2)
+        self.assertEqual(row["score"], 90.0)  # 100 * (4 + 5) / (5 * 2)
         self.assertEqual((await self.job())["state"], "done")
 
     async def test_request_has_only_rubric_and_transcript(self) -> None:
@@ -153,9 +151,9 @@ class FlowTests(EvaluatorCase):
         self.assertEqual(before, after)
         self.assertIsNone(after["decision"])
 
-    async def test_fabricated_quote_in_one_pass_leaves_the_criterion_unresolved_not_scored(self) -> None:
+    async def test_fabricated_quote_leaves_the_criterion_unresolved_not_scored(self) -> None:
         await self.finish_interview()
-        fake = Fake(lambda r: build(r, (4, 4, None), quote="a sentence the candidate never said"), build)
+        fake = Fake(lambda r: build(r, (4, 4, None), quote="a sentence the candidate never said"))
         await self.evaluator(fake).run_once()
         report = (await self.evaluation())["verified_report"]
         by = {c["criterion_id"]: c for c in report["criteria"]}
@@ -163,13 +161,11 @@ class FlowTests(EvaluatorCase):
         self.assertIn("invalid_quote", by["python"]["flags"])
         self.assertEqual((report["score"], report["coverage"]), (None, 0.0))  # nothing assessed; never a zero
 
-    async def test_hypothetical_claims_and_disagreement_are_unresolved(self) -> None:
+    async def test_hypothetical_claim_is_unresolved(self) -> None:
         await self.finish_interview()
-        fake = Fake(lambda r: build(r, (1, 4, None)), lambda r: build(r, (4, 4, None), claim="hypothetical"))
-        await self.evaluator(fake).run_once()
+        await self.evaluator(Fake(lambda r: build(r, (4, 4, None), claim="hypothetical"))).run_once()
         by = {c["criterion_id"]: c for c in (await self.evaluation())["verified_report"]["criteria"]}
-        self.assertEqual(by["python"]["status"], "unresolved")
-        self.assertEqual(by["caching"]["status"], "unresolved")
+        self.assertEqual((by["python"]["status"], by["caching"]["status"]), ("unresolved", "unresolved"))
         self.assertIn("claim_hypothetical", by["caching"]["flags"])
 
     async def test_no_candidate_answers_means_no_call_and_everything_unassessed(self) -> None:
@@ -208,7 +204,7 @@ class IdempotencyTests(EvaluatorCase):
         self.assertTrue(await self.evaluator(fake).run_once())
         async with self.db.connect() as conn:
             self.assertEqual(await conn.scalar(select(func.count()).select_from(evaluations)), 1)
-        self.assertEqual(fake.calls, 2)  # the first run's two passes only
+        self.assertEqual(fake.calls, 1)  # the first run's single call only
 
     async def test_completion_enqueues_one_evaluate_job_and_save_is_repeatable(self) -> None:
         await self.finish_interview()
@@ -253,11 +249,19 @@ class RetryTests(EvaluatorCase):
         self.assertEqual((row["state"], row["attempts"], row["last_error"]), ("failed", jobs.MAX_ATTEMPTS, "EvalFormatError"))
         self.assertIsNone(await self.evaluation())
 
-    async def test_one_bad_pass_saves_nothing(self) -> None:
+    async def test_malformed_output_saves_nothing_and_retries(self) -> None:
         await self.finish_interview()
-        await self.evaluator(Fake(build, "{}")).run_once()
+        fake = Fake("{}")
+        await self.evaluator(fake).run_once()
         self.assertIsNone(await self.evaluation())
-        self.assertEqual((await self.job())["state"], "pending")
+        self.assertEqual(((await self.job())["state"], fake.calls), ("pending", 1))
+
+    async def test_a_bare_array_root_is_rejected_not_accepted(self) -> None:
+        await self.finish_interview()
+        fake = Fake(lambda r: json.dumps(json.loads(build(r))["criteria"]))
+        await self.evaluator(fake).run_once()
+        self.assertIsNone(await self.evaluation())
+        self.assertEqual((await self.job())["last_error"], "EvalFormatError")
 
     async def test_rate_limit_honours_retry_after(self) -> None:
         await self.finish_interview()
@@ -314,22 +318,124 @@ class DiagnosticsTests(EvaluatorCase):
     def test_plain_exceptions_give_only_the_class(self) -> None:
         self.assertEqual(error_details(RuntimeError("boom with MARK")), {"error": "RuntimeError"})
 
-    async def test_each_failing_pass_is_logged_with_pass_and_attempt_and_job_behaviour_is_unchanged(self) -> None:
+    async def test_the_failing_call_is_logged_with_attempt_and_job_behaviour_is_unchanged(self) -> None:
         await self.finish_interview()
-        fake = Fake(self.error(), self.error(429, "Rate limit", {"retry-after": "9"}))
+        fake = Fake(self.error(429, "Rate limit", {"retry-after": "9"}))
         e = self.evaluator(fake)
         with self.assertLogs("parakh.evaluator", "WARNING") as logs:
             await e.run_once()
         text = "\n".join(logs.output)
         self.assertIn("evaluate_call_failed pass=1 attempt=1", text)
-        self.assertIn("evaluate_call_failed pass=2 attempt=1", text)
-        self.assertIn("code='json_validate_failed'", text)
-        self.assertIn("'retry-after': ", text.replace("retry-after='9'", "'retry-after': "))
+        self.assertEqual(fake.calls, 1)
         for forbidden in (self.SECRET, ANSWER, MARK, "Bearer"):
             self.assertNotIn(forbidden, text)
         row = await self.job()
         self.assertEqual((row["state"], row["attempts"]), ("pending", 1))
         self.assertIsNone(await self.evaluation())
+
+
+class ReliabilityTests(EvaluatorCase):
+    def provider(self, status, code, headers=None) -> ProviderError:
+        return ProviderError(status, {"error": {"code": code, "message": "m"}}, headers)
+
+    def test_reset_durations_parse(self) -> None:
+        for text, want in (("58.5s", 58.5), ("1m2.3s", 62.3), ("250ms", 0.25), ("2m", 120.0), ("23", 23.0), ("x", None)):
+            self.assertEqual(parse_duration(text), want, text)
+
+    def test_delay_is_the_longest_provider_wait(self) -> None:
+        exc = self.provider(429, "rate_limit_exceeded", {"retry-after": "24", "x-ratelimit-reset-tokens": "58.5s"})
+        self.assertEqual(rate_limit_delay(exc), 58.5)
+        self.assertIsNone(rate_limit_delay(self.provider(429, "x")))
+
+    async def test_429_waits_for_the_token_window_and_without_headers_longer_than_a_minute(self) -> None:
+        await self.finish_interview()
+        exc = self.provider(429, "rate_limit_exceeded", {"retry-after": "24", "x-ratelimit-reset-tokens": "58.5s"})
+        await self.evaluator(Fake(exc)).run_once()
+        self.assertGreaterEqual((await self.job())["due_at"], self.now + timedelta(seconds=58.5))
+        self.assertEqual((await self.job())["last_error"], "rate_limited")
+
+    async def test_429_without_timing_waits_over_one_minute(self) -> None:
+        await self.finish_interview()
+        await self.evaluator(Fake(self.provider(429, "rate_limit_exceeded"))).run_once()
+        self.assertGreaterEqual((await self.job())["due_at"], self.now + timedelta(seconds=60))
+
+    async def test_json_validate_failed_retries_with_a_fresh_single_call(self) -> None:
+        await self.finish_interview()
+        fake = Fake(self.provider(400, "json_validate_failed"), lambda r: build(r))
+        e = self.evaluator(fake)
+        await e.run_once()
+        row = await self.job()
+        self.assertEqual((row["state"], row["last_error"], fake.calls), ("pending", "json_validate_failed", 1))
+        self.now += timedelta(minutes=5)
+        await e.run_once()
+        self.assertEqual((fake.calls, (await self.job())["state"]), (2, "done"))
+        self.assertEqual(len((await self.evaluation())["runs_json"]["passes"]), 1)
+
+    async def test_one_call_per_attempt_never_concurrent(self) -> None:
+        await self.finish_interview()
+        running = peak = 0
+
+        async def gen(instructions: str, request: str) -> str:
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            await asyncio.sleep(0.01)
+            running -= 1
+            return build(request)
+
+        await self.evaluator(gen).run_once()
+        self.assertEqual(peak, 1)
+
+    def test_request_asks_for_a_root_object_and_strict_schema_is_unchanged(self) -> None:
+        self.assertIn("Never reply with a bare array", scoring.EVALUATOR_INSTRUCTIONS)
+        self.assertEqual(scoring.EVALUATOR_SCHEMA["type"], "object")
+        self.assertIs(scoring.EVALUATOR_SCHEMA["additionalProperties"], False)
+
+    async def test_groq_call_is_strict_low_reasoning_single_request(self) -> None:
+        import api.evaluator as mod
+
+        created = []
+
+        class Completions:
+            async def create(self, **kw):
+                created.append(kw)
+                msg = unittest.mock.Mock(content="{}")
+                return unittest.mock.Mock(choices=[unittest.mock.Mock(message=msg)])
+
+        client = unittest.mock.Mock(chat=unittest.mock.Mock(completions=Completions()))
+        with unittest.mock.patch("openai.AsyncOpenAI", return_value=client):
+            await mod.groq_generate("k", "m")("i", "r")
+        (kw,) = created
+        self.assertTrue(kw["response_format"]["json_schema"]["strict"])
+        self.assertEqual(kw["extra_body"], {"reasoning_effort": "low"})
+        self.assertEqual(kw["response_format"]["json_schema"]["schema"], scoring.EVALUATOR_SCHEMA)
+
+    async def test_other_bad_requests_fail_at_once_without_retry(self) -> None:
+        await self.finish_interview()
+        fake = Fake(self.provider(400, "invalid_request_error"))
+        await self.evaluator(fake).run_once()
+        row = await self.job()
+        self.assertEqual((row["state"], row["last_error"], row["attempts"]), ("failed", "bad_request", 1))
+        self.assertEqual(fake.calls, 1)
+
+    async def test_requeue_is_guarded_and_idempotent(self) -> None:
+        await self.finish_interview()
+        self.assertEqual(await requeue_failed(self.db, self.sid, apply=True), "not_failed")
+        e = self.evaluator(Fake(self.provider(400, "invalid_request_error")))
+        await e.run_once()
+        self.assertEqual((await self.job())["state"], "failed")
+        self.assertEqual(await requeue_failed(self.db, self.sid), "would_requeue")
+        self.assertEqual((await self.job())["state"], "failed")
+        self.assertEqual(await requeue_failed(self.db, self.sid, apply=True, now=self.now), "requeued")
+        row = await self.job()
+        self.assertEqual((row["state"], row["attempts"], row["last_error"], row["claim_token"]), ("pending", 0, None, None))
+        self.assertEqual(await requeue_failed(self.db, self.sid, apply=True), "not_failed")
+        await self.evaluator(Fake(build)).run_once()
+        self.assertEqual((await self.job())["state"], "done")
+        async with self.db.connect() as conn:
+            self.assertEqual(await conn.scalar(select(func.count()).select_from(jobs_table).where(jobs_table.c.kind == "evaluate")), 1)
+        self.assertEqual(await requeue_failed(self.db, self.sid, apply=True), "already_evaluated")
+        self.assertEqual(await requeue_failed(self.db, uuid.uuid4(), apply=True), "no_job")
 
 
 class IsolationTests(EvaluatorCase):

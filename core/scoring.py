@@ -1,9 +1,9 @@
 """Evaluation core: frozen transcript, pass validation, quote verification, reconciliation, scoring.
 
-Pure functions, no I/O. Two independent evaluator passes each score every criterion 1 to 5 or null.
-Python then checks every claim against the frozen transcript. A score survives only with at least one
-exact candidate-turn quote and a `demonstrated` claim; anything else is unscored with a review flag.
-Passes agree within one point (mean), disagree (unresolved) or one is unscored (unresolved).
+Pure functions, no I/O. MVP: one evaluator pass scores every criterion 1 to 5 or null (it is not
+cross-checked by a second pass). Python then checks every claim against the frozen transcript. A score
+survives only with at least one exact candidate-turn quote and a `demonstrated` claim; anything else is
+unscored with a review flag. `reconcile`/`build_report` (two passes) are kept but unused in the MVP path.
 Unscored criteria are excluded from the score and never counted as zero. Nothing here decides
 anything about the candidate: the score is advisory and the recruiter decides.
 """
@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from core.plan import InterviewPlan
 
-EVAL_PROMPT_VERSION = "eval-v1"
+EVAL_PROMPT_VERSION = "eval-v2"
 MIN_QUOTE_CHARS = 15
 MAX_QUOTE_CHARS = 500
 MAX_QUOTES = 4
@@ -41,7 +41,7 @@ claim_type: demonstrated, hypothetical, negated, other_person, retracted or none
 rationale: one or two sentences explaining the score or why it is null.
 evidence: for a score, one to four items {event_id, quote}. Each quote is copied exactly, character for character, from one candidate turn, and event_id is that turn's id. Never quote the interviewer. Never paraphrase. Empty list when the score is null.
 
-Reply with one JSON object, {"criteria": [...]}, and nothing else."""
+The reply is ONE JSON object whose only key is "criteria", and "criteria" holds the array of per-criterion objects. Never reply with a bare array: the first character of the reply must be { and the last }. Reply with that object and nothing else."""
 
 EVALUATOR_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -233,6 +233,55 @@ def verify_pass(parsed: EvalPass, turns: list[Turn]) -> dict[str, Verified]:
     return out
 
 
+def single_report(plan: InterviewPlan, v: dict[str, Verified]) -> list[dict[str, Any]]:
+    """One pass, no second opinion. Same per-criterion shape as `reconcile`, with one-item lists.
+
+    assessed: a score that survived verification. unassessed: the model gave no score. unresolved: the
+    model scored but verification voided it (bad quote, hypothetical, anchor mismatch...): human review.
+    """
+    report = []
+    for c in plan.criteria:
+        x = v[c.id]
+        flags = sorted(set(x.flags))
+        if x.score is not None:
+            status, score = "assessed", float(x.score)
+        elif flags == ["no_score"]:
+            status, score = "unassessed", None
+            flags = ["insufficient_evidence", "no_score"]
+        else:
+            status, score = "unresolved", None
+            flags = sorted(set(flags) | {"verification_failed"})
+        report.append(
+            {
+                "criterion_id": c.id,
+                "name": c.name,
+                "status": status,
+                "score": score,
+                "pass_scores": [x.score],
+                "anchors": [c.anchors[int(x.score) - 1]] if x.score is not None else [],
+                "rationales": [x.rationale],
+                "quotes": list(x.quotes),
+                "flags": flags,
+            }
+        )
+    return report
+
+
+def build_single_report(plan: InterviewPlan, v: dict[str, Verified]) -> dict[str, Any]:
+    criteria = single_report(plan, v)
+    score, coverage = totals(criteria)
+    return {
+        "prompt_version": EVAL_PROMPT_VERSION,
+        "advisory": True,
+        "method": "single_pass",
+        "score": score,
+        "coverage": coverage,
+        "partial": coverage < 1.0,
+        "criteria": criteria,
+        "flags": [{"criterion_id": r["criterion_id"], "code": f} for r in criteria for f in r["flags"]],
+    }
+
+
 def reconcile(plan: InterviewPlan, a: dict[str, Verified], b: dict[str, Verified]) -> list[dict[str, Any]]:
     """Per criterion: assessed (agreement), unresolved (disagreement or one unscored) or unassessed."""
     report = []
@@ -301,5 +350,8 @@ def build_report(plan: InterviewPlan, a: dict[str, Verified], b: dict[str, Verif
 
 def empty_report(plan: InterviewPlan, reason: str) -> dict[str, Any]:
     """Nothing to evaluate: every criterion stays unassessed. No model call, no zero scores."""
-    blank = {c.id: Verified(None, "", [], [reason]) for c in plan.criteria}
-    return build_report(plan, blank, blank)
+    report = build_single_report(plan, {c.id: Verified(None, "", [], ["no_score"]) for c in plan.criteria})
+    for r in report["criteria"]:
+        r["flags"] = sorted({*r["flags"], reason})
+    report["flags"] = [{"criterion_id": r["criterion_id"], "code": f} for r in report["criteria"] for f in r["flags"]]
+    return report
