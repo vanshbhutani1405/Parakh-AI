@@ -1,0 +1,361 @@
+"""Database transactions for interviews, sessions and events.
+
+Every session write follows the write rule in one short transaction: lock the session row,
+return the existing result for a replayed event key, check status, owner and expected version,
+allocate the next seq, append the event, store the snapshot and increment the version.
+Callers never hold a transaction across a provider call. Nothing here logs text.
+"""
+
+import uuid
+from datetime import datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
+
+from core.db import events, interviews, jobs, sessions
+from core.plan import InterviewPlan
+
+EventKind = Literal["answer", "reply_planned", "playout", "session_started", "ownership", "session_ended"]
+APPEND_KINDS = ("answer", "reply_planned", "playout")
+
+
+class StoreError(Exception):
+    pass
+
+
+class NotFound(StoreError):
+    pass
+
+
+class NotOwner(StoreError):
+    """The writer is not `sessions.owner`: it was superseded and must stop output."""
+
+
+class VersionConflict(StoreError):
+    def __init__(self, expected: int, actual: int) -> None:
+        super().__init__(f"expected version {expected}, session is at {actual}")
+        self.expected = expected
+        self.actual = actual
+
+
+class SessionCompleted(StoreError):
+    """Late write after completion."""
+
+
+class InvalidState(StoreError):
+    pass
+
+
+class EventKeyConflict(StoreError):
+    """The event key exists with different content."""
+
+
+class InterviewRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: uuid.UUID
+    role: str
+    duration_s: int
+    plan: InterviewPlan
+    prompt_version: str
+    live_model: str
+
+
+class SessionRecord(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    id: uuid.UUID
+    interview_id: uuid.UUID
+    status: str
+    room: str
+    expires_at: datetime
+    started_at: datetime | None
+    deadline_at: datetime | None
+    snapshot: dict[str, Any] | None
+    version: int
+    owner: str | None
+    epoch: int
+    stop_requested: bool
+    ended_at: datetime | None
+    end_reason: str | None
+
+
+class NewEvent(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    event_key: str
+    kind: EventKind
+    turn_id: str | None = None
+    speaker: Literal["candidate", "agent"] | None = None
+    text: str | None = None
+    payload: dict[str, Any] | None = None
+
+
+class EventRecord(NewEvent):
+    id: uuid.UUID
+    seq: int
+    created_at: datetime
+
+
+class WriteResult(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    event: EventRecord
+    version: int
+    """Session version after the write. Pass it as `expected_version` next time."""
+    replayed: bool
+
+
+# --- interviews and sessions ------------------------------------------------------------
+
+
+async def create_interview(
+    db: AsyncEngine, plan: InterviewPlan, jd: str, prompt_version: str, live_model: str
+) -> uuid.UUID:
+    interview_id = uuid.uuid4()
+    async with db.begin() as conn:
+        await conn.execute(
+            insert(interviews).values(
+                id=interview_id,
+                role=plan.role,
+                jd=jd,
+                duration_s=plan.duration_s,
+                plan_json=plan.model_dump(mode="json"),
+                prompt_version=prompt_version,
+                live_model=live_model,
+            )
+        )
+    return interview_id
+
+
+async def get_interview(db: AsyncEngine, interview_id: uuid.UUID) -> InterviewRecord:
+    async with db.connect() as conn:
+        row = (await conn.execute(select(interviews).where(interviews.c.id == interview_id))).mappings().first()
+    if row is None:
+        raise NotFound(f"interview {interview_id}")
+    return InterviewRecord(
+        id=row["id"],
+        role=row["role"],
+        duration_s=row["duration_s"],
+        plan=InterviewPlan.model_validate(row["plan_json"]),
+        prompt_version=row["prompt_version"],
+        live_model=row["live_model"],
+    )
+
+
+async def create_session(
+    db: AsyncEngine, interview_id: uuid.UUID, invite_hash: str, expires_at: datetime
+) -> SessionRecord:
+    session_id = uuid.uuid4()
+    async with db.begin() as conn:
+        await conn.execute(
+            insert(sessions).values(
+                id=session_id,
+                interview_id=interview_id,
+                invite_hash=invite_hash,
+                expires_at=expires_at,
+                room=f"parakh-{session_id.hex}",
+            )
+        )
+    return await get_session(db, session_id)
+
+
+async def get_session(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
+    async with db.connect() as conn:
+        return await _session(conn, session_id, lock=False)
+
+
+async def claim_ownership(db: AsyncEngine, session_id: uuid.UUID, owner: str) -> SessionRecord:
+    """A starting agent takes the session: set owner, increment epoch and version atomically.
+
+    Any later write by the previous owner fails the owner check. Returns the record to restore from.
+    """
+    async with db.begin() as conn:
+        s = await _session(conn, session_id, lock=True)
+        if s.status == "completed":
+            raise SessionCompleted(f"session {session_id} is completed")
+        epoch = s.epoch + 1
+        await conn.execute(
+            update(sessions)
+            .where(sessions.c.id == session_id)
+            .values(owner=owner, epoch=epoch, version=s.version + 1)
+        )
+        await _append(
+            conn,
+            session_id,
+            NewEvent(event_key=f"ownership:{epoch}", kind="ownership", payload={"epoch": epoch}),
+        )
+        return await _session(conn, session_id, lock=False)
+
+
+# --- session writes ---------------------------------------------------------------------
+
+
+async def start_session(
+    db: AsyncEngine,
+    session_id: uuid.UUID,
+    owner: str,
+    expected_version: int,
+    snapshot: BaseModel,
+    started_at: datetime,
+    deadline_at: datetime,
+) -> WriteResult:
+    """Start the clock. The absolute deadline is written here once and never changed."""
+
+    async def check(s: SessionRecord) -> None:
+        if s.status != "invited" or s.deadline_at is not None:
+            raise InvalidState("session already started; restore it instead")
+
+    return await _write(
+        db, session_id, owner, expected_version,
+        # The deadline is part of the event, so a start with another deadline is a key conflict, not a replay.
+        NewEvent(
+            event_key="session_started",
+            kind="session_started",
+            payload={"started_at": started_at.isoformat(), "deadline_at": deadline_at.isoformat()},
+        ),
+        snapshot, check,
+        {"status": "active", "started_at": started_at, "deadline_at": deadline_at},
+    )
+
+
+async def append_event(
+    db: AsyncEngine,
+    session_id: uuid.UUID,
+    owner: str,
+    expected_version: int,
+    event: NewEvent,
+    snapshot: BaseModel,
+) -> WriteResult:
+    """Append one answer, planned reply or playout event with the snapshot that follows it.
+
+    A committed answer also enqueues one analyze job in the same transaction.
+    """
+    if event.kind not in APPEND_KINDS:
+        raise InvalidState(f"{event.kind} events are written by their own operation")
+    return await _write(db, session_id, owner, expected_version, event, snapshot, _require_active, {})
+
+
+async def complete_session(
+    db: AsyncEngine,
+    session_id: uuid.UUID,
+    owner: str,
+    expected_version: int,
+    snapshot: BaseModel,
+    end_reason: str,
+    ended_at: datetime,
+) -> WriteResult:
+    """Freeze the session and enqueue `evaluate:{session_id}` atomically."""
+    return await _write(
+        db, session_id, owner, expected_version,
+        NewEvent(event_key="session_ended", kind="session_ended", payload={"end_reason": end_reason}),
+        snapshot, _require_active,
+        {"status": "completed", "ended_at": ended_at, "end_reason": end_reason},
+    )
+
+
+async def list_events(db: AsyncEngine, session_id: uuid.UUID, after_seq: int = 0) -> list[EventRecord]:
+    async with db.connect() as conn:
+        rows = (
+            await conn.execute(
+                select(events)
+                .where(events.c.session_id == session_id, events.c.seq > after_seq)
+                .order_by(events.c.seq)
+            )
+        ).mappings()
+        return [_event(r) for r in rows]
+
+
+async def latest_answer_seq(db: AsyncEngine, session_id: uuid.UUID) -> int:
+    """Seq of the newest committed answer, or 0. Used to find an answer still needing a reply."""
+    async with db.connect() as conn:
+        value = await conn.scalar(
+            select(func.max(events.c.seq)).where(events.c.session_id == session_id, events.c.kind == "answer")
+        )
+    return value or 0
+
+
+# --- internals --------------------------------------------------------------------------
+
+
+async def _require_active(s: SessionRecord) -> None:
+    if s.status != "active":
+        raise InvalidState(f"session is {s.status}, not active")
+
+
+async def _write(
+    db: AsyncEngine,
+    session_id: uuid.UUID,
+    owner: str,
+    expected_version: int,
+    event: NewEvent,
+    snapshot: BaseModel,
+    check,
+    session_values: dict[str, Any],
+) -> WriteResult:
+    async with db.begin() as conn:
+        s = await _session(conn, session_id, lock=True)
+        existing = (
+            await conn.execute(
+                select(events).where(events.c.session_id == session_id, events.c.event_key == event.event_key)
+            )
+        ).mappings().first()
+        if existing is not None:
+            record = _event(existing)
+            if NewEvent.model_validate(record.model_dump(include=set(NewEvent.model_fields))) != event:
+                raise EventKeyConflict(f"event key {event.event_key} exists with different content")
+            return WriteResult(event=record, version=s.version, replayed=True)
+
+        if s.status == "completed":
+            raise SessionCompleted(f"session {session_id} is completed")
+        if s.owner != owner:
+            raise NotOwner(f"session {session_id} is owned by another agent")
+        if s.version != expected_version:
+            raise VersionConflict(expected_version, s.version)
+        await check(s)
+
+        record = await _append(conn, session_id, event)
+        version = s.version + 1
+        await conn.execute(
+            update(sessions)
+            .where(sessions.c.id == session_id)
+            .values(snapshot=snapshot.model_dump(mode="json"), version=version, **session_values)
+        )
+        if event.kind == "answer":
+            await _enqueue(conn, session_id, "analyze", f"analyze:{record.id}")
+        if event.kind == "session_ended":
+            await _enqueue(conn, session_id, "evaluate", f"evaluate:{session_id}")
+        return WriteResult(event=record, version=version, replayed=False)
+
+
+async def _append(conn: AsyncConnection, session_id: uuid.UUID, event: NewEvent) -> EventRecord:
+    """Append under the session row lock, so max(seq) + 1 is safe; the unique key is the backstop."""
+    seq = (await conn.scalar(select(func.max(events.c.seq)).where(events.c.session_id == session_id)) or 0) + 1
+    row = (
+        await conn.execute(
+            insert(events)
+            .values(id=uuid.uuid4(), session_id=session_id, seq=seq, **event.model_dump())
+            .returning(*events.c)
+        )
+    ).mappings().one()
+    return _event(row)
+
+
+async def _enqueue(conn: AsyncConnection, session_id: uuid.UUID, kind: str, dedupe_key: str) -> None:
+    await conn.execute(
+        insert(jobs).values(id=uuid.uuid4(), session_id=session_id, kind=kind, dedupe_key=dedupe_key, due_at=func.now())
+    )
+
+
+async def _session(conn: AsyncConnection, session_id: uuid.UUID, lock: bool) -> SessionRecord:
+    query = select(sessions).where(sessions.c.id == session_id)
+    row = (await conn.execute(query.with_for_update() if lock else query)).mappings().first()
+    if row is None:
+        raise NotFound(f"session {session_id}")
+    return SessionRecord.model_validate({k: row[k] for k in SessionRecord.model_fields})
+
+
+def _event(row) -> EventRecord:
+    return EventRecord.model_validate({k: row[k] for k in EventRecord.model_fields})

@@ -50,6 +50,37 @@ Offline unit tests:
 
 Values set by the spec: 30 s closing reserve, one probe per criterion, at least 60 s per criterion plus 45 s for opening and closing, 3 to 6 criteria, 5 to 30 minutes. Values chosen here, because the spec gives none: `PROBE_MIN_S = 30`, `CANDIDATE_QA_MIN_S = 60` and `MAX_UTTERANCE_WORDS = 60`.
 
+## Phase 3 Persistence
+
+- `core/db.py` holds the schema: six tables in the private `parakh` Postgres schema.
+- `migrations/` holds the Alembic revision.
+- `core/store.py` holds the transactions.
+- `agent/recovery.py` holds the persisted session state and the resume rules.
+
+Apply the schema once `DATABASE_URL` is set. Use the Supabase pooler URL with the `postgresql+psycopg://` scheme.
+
+```powershell
+.\venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head
+```
+
+Preview the SQL without connecting:
+
+```powershell
+.\venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head --sql
+```
+
+Run the tests:
+
+```powershell
+.\venv\Scripts\python.exe -m unittest tests.test_store tests.test_director tests.test_sentence_tts -v
+```
+
+The persistence tests run the real store code on a temporary SQLite database. With `TEST_DATABASE_URL` set to a disposable Postgres database, they run in a throwaway schema there, including a row-lock concurrency test. Never point it at production.
+
+**Windows note:** Smart App Control blocks the compiled modules of SQLAlchemy and psycopg.
+- **SQLAlchemy:** the Windows venv uses SQLAlchemy's official pure-Python wheel of the same version (`pip install --force-reinstall --no-deps --only-binary=:all: --platform any sqlalchemy==2.1.10`). A plain `pip install -r requirements.lock` on Windows brings the blocked build back.
+- **psycopg:** it cannot load on Windows at all. Run migrations and Postgres tests from Linux or WSL, or in deployment.
+
 ## Engineering notes
 
 ### Sentence-level Timbre synthesis (livekit-agents 1.9.6, livekit-plugins-gnani 1.9.6)
