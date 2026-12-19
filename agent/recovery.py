@@ -762,7 +762,8 @@ class InterviewRun:
                 )
                 self.version, self.state = result.version, ended
                 logger.info("session_completed reason=%s", decision.snapshot.end_reason)
-            except (store.NotOwner, store.VersionConflict, store.SessionCompleted) as exc:
+            except (store.NotOwner, store.VersionConflict, store.SessionCompleted, store.EventKeyConflict) as exc:
+                # EventKeyConflict: the API already completed the session on a candidate stop.
                 logger.warning("session_complete_rejected error=%s", type(exc).__name__)
         self.stopped = True
         self.voice.close()

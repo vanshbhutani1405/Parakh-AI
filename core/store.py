@@ -7,7 +7,7 @@ Callers never hold a transaction across a provider call. Nothing here logs text.
 """
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
@@ -228,11 +228,30 @@ async def record_consent(db: AsyncEngine, session_id: uuid.UUID, policy_version:
 
 
 async def request_stop(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
-    """Persist an early-stop request. The owning agent finalizes the session. Repeats are safe."""
+    """Candidate stop. Completes an active session and enqueues its evaluation in one transaction.
+
+    The agent's snapshot and `version` are left alone, so its later writes fail the completed check
+    instead of racing this one. A session that has not started only records the request. Repeats are safe.
+    """
     async with db.begin() as conn:
         s = await _session(conn, session_id, lock=True)
-        if s.status != "completed" and not s.stop_requested:
-            await conn.execute(update(sessions).where(sessions.c.id == session_id).values(stop_requested=True))
+        if s.status == "completed":
+            return s
+        values: dict[str, Any] = {"stop_requested": True}
+        if s.status == "active":
+            ended_at = datetime.now(UTC)
+            values.update(status="completed", ended_at=ended_at, end_reason="stopped")
+            await _append(
+                conn,
+                session_id,
+                NewEvent(
+                    event_key="session_ended",
+                    kind="session_ended",
+                    payload={"end_reason": "stopped", "ended_at": ended_at.isoformat()},
+                ),
+            )
+            await _enqueue(conn, session_id, "evaluate", f"evaluate:{session_id}")
+        await conn.execute(update(sessions).where(sessions.c.id == session_id).values(**values))
         return await _session(conn, session_id, lock=False)
 
 

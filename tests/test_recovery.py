@@ -541,7 +541,9 @@ class ReminderTest(RunCase):
                 if run.voice.said[-1] == REMINDER_TEXT:
                     break
             self.assertEqual(run.voice.said[-1], REMINDER_TEXT)
-            await store.request_stop(self.db, self.sid)  # let the clock loop end on its own
+            # Set only the flag: request_stop now completes the session itself, which would race the clock's own finish.
+            async with self.db.begin() as conn:
+                await conn.execute(update(sessions).where(sessions.c.id == self.sid).values(stop_requested=True))
             await asyncio.wait_for(task, 5)
         self.assertEqual((await store.get_session(self.db, self.sid)).end_reason, "stopped")
 

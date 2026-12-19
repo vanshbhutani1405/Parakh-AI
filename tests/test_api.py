@@ -33,7 +33,7 @@ from api.auth import invite_hash  # noqa: E402
 from api.dispatch import LiveKitGateway  # noqa: E402
 from api.main import create_app  # noqa: E402
 from core import store  # noqa: E402
-from core.db import sessions  # noqa: E402
+from core.db import jobs as jobs_table, sessions  # noqa: E402
 from core.planner import PlanError, criterion_ids  # noqa: E402
 from core.settings import Settings  # noqa: E402
 from tests import test_store as ts  # noqa: E402
@@ -372,7 +372,7 @@ class TokenTest(unittest.TestCase):
 
 
 class EndTest(ApiCase):
-    async def test_end_persists_stop_without_touching_agent_state(self) -> None:
+    async def test_end_before_start_only_persists_the_request(self) -> None:
         secret, sid = await self.invite()
         await self.join(secret)
         before = await self.row(sid)
@@ -385,6 +385,82 @@ class EndTest(ApiCase):
         self.assertTrue(after["stop_requested"])
         self.assertEqual((after["version"], after["snapshot"], after["owner"]),
                          (before["version"], before["snapshot"], before["owner"]))
+        self.assertEqual((after["status"], await self.jobs(sid, "evaluate")), (before["status"], []))
+
+    async def jobs(self, sid: uuid.UUID, kind: str) -> list:
+        async with self.db.connect() as conn:
+            return list((await conn.execute(select(jobs_table).where(
+                jobs_table.c.session_id == sid, jobs_table.c.kind == kind))).mappings())
+
+    async def active(self, owner: str = "agent-a"):
+        secret, sid = await self.invite()
+        await self.join(secret)
+        claimed = await store.claim_ownership(self.db, sid, owner)
+        state = ts.SessionState(director=ts.d.start(self.plan, ts.T0).snapshot)
+        started = await store.start_session(
+            self.db, sid, owner, claimed.version, state,
+            ts.to_datetime(ts.T0), ts.to_datetime(state.director.deadline_at),
+        )
+        return secret, sid, state, started.version
+
+    async def test_end_completes_an_active_session_with_event_and_evaluate_job(self) -> None:
+        secret, sid, _, _ = await self.active()
+        before = await self.row(sid)
+        status, data, _ = await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((status, data["status"], data["stop_requested"]), (200, "completed", True))
+        after = await self.row(sid)
+        self.assertEqual((after["status"], after["end_reason"]), ("completed", "stopped"))
+        self.assertIsNotNone(after["ended_at"])
+        self.assertEqual((after["version"], after["snapshot"], after["owner"]),
+                         (before["version"], before["snapshot"], before["owner"]))
+        ended = [e for e in await store.list_events(self.db, sid) if e.kind == "session_ended"]
+        self.assertEqual(len(ended), 1)
+        self.assertEqual(ended[0].payload["end_reason"], "stopped")
+        queued = await self.jobs(sid, "evaluate")
+        self.assertEqual([j["dedupe_key"] for j in queued], [f"evaluate:{sid}"])
+
+    async def test_repeated_end_does_not_duplicate_event_job_or_end_time(self) -> None:
+        secret, sid, _, _ = await self.active()
+        for _ in range(3):
+            self.assertEqual((await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret)))[0], 200)
+        first = (await self.row(sid))["ended_at"]
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((await self.row(sid))["ended_at"], first)
+        events = [e for e in await store.list_events(self.db, sid) if e.kind == "session_ended"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(len(await self.jobs(sid, "evaluate")), 1)
+
+    async def test_end_cannot_complete_another_session(self) -> None:
+        secret, sid, _, _ = await self.active()
+        other_secret, other, _, _ = await self.active("agent-b")
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        self.assertEqual((await self.row(other))["status"], "active")
+        self.assertEqual(await self.jobs(other, "evaluate"), [])
+        self.assertEqual((await call(self.app, "POST", "/v1/candidate/end", self.bearer("nope")))[0], 401)
+
+    async def test_later_agent_completion_and_writes_are_rejected_without_new_job(self) -> None:
+        secret, sid, state, version = await self.active()
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        ended = await self.row(sid)
+        with self.assertRaises((store.SessionCompleted, store.EventKeyConflict)):
+            await store.complete_session(self.db, sid, "agent-a", version, state, "stopped",
+                                         ts.to_datetime(ts.T0 + 5))
+        with self.assertRaises(store.SessionCompleted):
+            await store.append_event(self.db, sid, "agent-a", version, ts.answer_event("late", "late"), state)
+        after = await self.row(sid)
+        self.assertEqual((after["ended_at"], after["end_reason"], after["version"]),
+                         (ended["ended_at"], ended["end_reason"], ended["version"]))
+        self.assertEqual(len(await self.jobs(sid, "evaluate")), 1)
+
+    async def test_agent_completion_still_enqueues_one_evaluate_job(self) -> None:
+        _, sid, state, version = await self.active()
+        await store.complete_session(self.db, sid, "agent-a", version, state, "deadline", ts.to_datetime(ts.T0 + 600))
+        self.assertEqual((await self.row(sid))["end_reason"], "deadline")
+        self.assertEqual(len(await self.jobs(sid, "evaluate")), 1)
+        # An API stop after the agent finished changes nothing and adds nothing.
+        await store.request_stop(self.db, sid)
+        self.assertEqual(len(await self.jobs(sid, "evaluate")), 1)
+        self.assertEqual((await self.row(sid))["end_reason"], "deadline")
 
     async def test_end_rejects_unknown_invites_and_reports_completed_sessions(self) -> None:
         self.assertEqual((await call(self.app, "POST", "/v1/candidate/end", self.bearer("nope")))[0], 401)
