@@ -56,6 +56,44 @@ def groq_generate(api_key: str, model: str) -> Generate:
     return generate
 
 
+MAX_ERROR_MESSAGE_CHARS = 200
+RATE_LIMIT_HEADERS = (
+    "retry-after",
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-reset-tokens",
+)
+
+
+def error_details(exc: BaseException) -> dict[str, str]:
+    """Safe, bounded fields for a failed provider call. Never the request, a header other than the
+    rate-limit allowlist, `failed_generation` or any other part of the response body."""
+    details = {"error": type(exc).__name__[:60]}
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        details["status"] = str(status)
+    body = getattr(exc, "body", None)
+    err = body.get("error", body) if isinstance(body, dict) else None
+    code = (err.get("code") or err.get("type")) if isinstance(err, dict) else getattr(exc, "code", None)
+    if isinstance(code, str) and code:
+        details["code"] = code[:60]
+    message = err.get("message") if isinstance(err, dict) else None
+    if not isinstance(message, str):
+        message = getattr(exc, "message", None)
+    if isinstance(message, str) and message:
+        details["message"] = " ".join(message.split())[:MAX_ERROR_MESSAGE_CHARS]
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if status == 429 and headers is not None:
+        for name in RATE_LIMIT_HEADERS:
+            value = headers.get(name)
+            if value is not None:
+                details[name] = str(value)[:40]
+    return details
+
+
 def _retry_after_header(exc: BaseException) -> float | None:
     headers = getattr(getattr(exc, "response", None), "headers", None)
     try:
@@ -116,7 +154,7 @@ class Evaluator:
                 report = scoring.empty_report(plan, "no_candidate_answers")
             else:
                 request = scoring.render_request(plan, turns)
-                raws = await asyncio.gather(*(self._call(request) for _ in range(PASSES)))
+                raws = await asyncio.gather(*(self._call(request, n, job.attempts) for n in range(1, PASSES + 1)))
                 parsed = [scoring.parse_pass(raw, plan) for raw in raws]
                 verified = [scoring.verify_pass(p, turns) for p in parsed]
                 report = scoring.build_report(plan, verified[0], verified[1])
@@ -151,8 +189,16 @@ class Evaluator:
             job.id, saved, report["coverage"], len(report["flags"]), job.attempts,
         )
 
-    async def _call(self, request: str) -> str:
-        return await asyncio.wait_for(self.generate(scoring.EVALUATOR_INSTRUCTIONS, request), CALL_TIMEOUT_S)
+    async def _call(self, request: str, pass_no: int = 0, attempt: int = 0) -> str:
+        try:
+            return await asyncio.wait_for(self.generate(scoring.EVALUATOR_INSTRUCTIONS, request), CALL_TIMEOUT_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # Logged per pass, so both failures show even though gather surfaces only the first.
+            fields = " ".join(f"{k}={v!r}" for k, v in error_details(exc).items())
+            logger.warning("evaluate_call_failed pass=%d attempt=%d %s", pass_no, attempt, fields)
+            raise
 
     async def _retry(self, job: jobs.Job, exc: Exception) -> None:
         limited = _rate_limited(exc)

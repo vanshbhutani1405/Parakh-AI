@@ -19,7 +19,7 @@ from sqlalchemy import func, insert, select
 from agent import director as d
 from agent.recovery import ReplyStatus, SessionState, answer_event, playout_event, to_datetime
 from api import jobs
-from api.evaluator import Evaluator
+from api.evaluator import Evaluator, error_details
 from core import scoring, store
 from core.db import evaluations, events, jobs as jobs_table, ledger_entries, sessions
 from tests import test_api as ta
@@ -275,6 +275,61 @@ class RetryTests(EvaluatorCase):
         with unittest.mock.patch("api.evaluator.CALL_TIMEOUT_S", 0.05):
             await self.evaluator(hang).run_once()
         self.assertEqual((await self.job())["last_error"], "TimeoutError")
+
+
+class ProviderError(Exception):
+    """Shaped like openai.APIStatusError."""
+
+    def __init__(self, status, body, headers=None) -> None:
+        super().__init__("provider error")
+        self.status_code, self.body = status, body
+        self.response = unittest.mock.Mock(headers=headers or {})
+
+
+class DiagnosticsTests(EvaluatorCase):
+    SECRET = "failed_generation_SECRET"
+
+    def error(self, status=400, message="Failed to generate JSON.\n" + "x" * 500, headers=None) -> ProviderError:
+        body = {"error": {"message": message, "type": "invalid_request_error", "code": "json_validate_failed",
+                          "failed_generation": self.SECRET}}
+        return ProviderError(status, body, headers)
+
+    def test_details_are_bounded_and_never_include_failed_generation_or_auth(self) -> None:
+        details = error_details(self.error(headers={"authorization": "Bearer sk-SECRET", "retry-after": "7"}))
+        self.assertEqual((details["status"], details["code"]), ("400", "json_validate_failed"))
+        self.assertLessEqual(len(details["message"]), 200)
+        self.assertNotIn("\n", details["message"])
+        self.assertNotIn("retry-after", details)  # headers only for 429
+        self.assertNotIn(self.SECRET, repr(details))
+        self.assertNotIn("sk-SECRET", repr(details))
+
+    def test_rate_limit_headers_are_an_allowlist(self) -> None:
+        headers = {"retry-after": "12", "x-ratelimit-remaining-tokens": "0", "authorization": "Bearer sk-SECRET",
+                   "set-cookie": "a=b"}
+        details = error_details(self.error(429, "Rate limit reached", headers))
+        self.assertEqual((details["retry-after"], details["x-ratelimit-remaining-tokens"]), ("12", "0"))
+        self.assertNotIn("sk-SECRET", repr(details))
+        self.assertNotIn("set-cookie", details)
+
+    def test_plain_exceptions_give_only_the_class(self) -> None:
+        self.assertEqual(error_details(RuntimeError("boom with MARK")), {"error": "RuntimeError"})
+
+    async def test_each_failing_pass_is_logged_with_pass_and_attempt_and_job_behaviour_is_unchanged(self) -> None:
+        await self.finish_interview()
+        fake = Fake(self.error(), self.error(429, "Rate limit", {"retry-after": "9"}))
+        e = self.evaluator(fake)
+        with self.assertLogs("parakh.evaluator", "WARNING") as logs:
+            await e.run_once()
+        text = "\n".join(logs.output)
+        self.assertIn("evaluate_call_failed pass=1 attempt=1", text)
+        self.assertIn("evaluate_call_failed pass=2 attempt=1", text)
+        self.assertIn("code='json_validate_failed'", text)
+        self.assertIn("'retry-after': ", text.replace("retry-after='9'", "'retry-after': "))
+        for forbidden in (self.SECRET, ANSWER, MARK, "Bearer"):
+            self.assertNotIn(forbidden, text)
+        row = await self.job()
+        self.assertEqual((row["state"], row["attempts"]), ("pending", 1))
+        self.assertIsNone(await self.evaluation())
 
 
 class IsolationTests(EvaluatorCase):
