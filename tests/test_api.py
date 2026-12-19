@@ -400,3 +400,58 @@ class EndTest(ApiCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HealthAndConsumersTest(ts.StoreCase):
+    """Deployment checks: health endpoints, and that both consumers start with the app."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        self.noop = FakeGenerate("{}")
+        self.lifespans = []
+
+    async def asyncTearDown(self) -> None:
+        for lifespan in self.lifespans:  # stop the consumers before the database goes away
+            await lifespan.__aexit__(None, None, None)
+        await super().asyncTearDown()
+
+    async def run_app(self, **kw):
+        app = create_app(SETTINGS, db=self.db, gateway=FakeGateway(self.db), generate=self.noop, **kw)
+        lifespan = app.router.lifespan_context(app)
+        await lifespan.__aenter__()
+        self.lifespans.append(lifespan)
+        return app
+
+    async def test_health_is_public_and_returns_nothing_sensitive(self) -> None:
+        app = await self.run_app(start_analyst=False, start_evaluator=False)
+        status, data, _ = await call(app, "GET", "/healthz")
+        self.assertEqual((status, data), (200, {"status": "ok"}))
+        status, data, _ = await call(app, "GET", "/readyz")
+        self.assertEqual((status, data), (200, {"status": "ready"}))
+
+    async def test_not_ready_when_the_database_fails_and_says_nothing_about_why(self) -> None:
+        app = await self.run_app(start_analyst=False, start_evaluator=False)
+
+        class Broken:
+            def connect(self):
+                raise RuntimeError("password=hunter2 host=db.internal")
+
+        app.state.db = Broken()
+        status, data, _ = await call(app, "GET", "/readyz")
+        self.assertEqual((status, data), (503, {"status": "unavailable"}))
+
+    async def test_analyst_and_evaluator_both_start_in_the_api_process(self) -> None:
+        app = await self.run_app(analyst_generate=FakeGenerate("{}"), evaluate_generate=FakeGenerate("{}"))
+        self.assertEqual(app.state.consumers, ["analyst", "evaluator"])
+
+    async def test_evaluator_stays_off_without_a_groq_key_but_the_api_runs(self) -> None:
+        app = await self.run_app(analyst_generate=FakeGenerate("{}"))
+        self.assertEqual(app.state.consumers, ["analyst"])
+        status, _, _ = await call(app, "GET", "/healthz")
+        self.assertEqual(status, 200)
+
+    async def test_cors_allows_only_the_configured_frontend_origin(self) -> None:
+        app = await self.run_app(start_analyst=False, start_evaluator=False)
+        for origin, allowed in (("http://localhost:3000", True), ("https://evil.example", False)):
+            _, _, headers = await call(app, "GET", "/healthz", {"origin": origin})
+            self.assertEqual(headers.get("access-control-allow-origin") == origin, allowed, origin)

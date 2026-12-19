@@ -1,7 +1,8 @@
 """FastAPI application.
 
-Deploy:     uvicorn api.main:app --host 0.0.0.0 --port $PORT
+Deploy:     uvicorn api.main:app --host 0.0.0.0 --port $PORT      (Render; see render.yaml)
 Local:      python -m api.main        (also correct on Windows, see below)
+Health:     GET /healthz (process is up), GET /readyz (database reachable). Neither returns details.
 
 Importing `core.db` selects Windows' selector event loop policy, which psycopg's async mode needs.
 Uvicorn's own CLI on Windows builds its loop from an explicit factory that ignores that policy, so
@@ -10,12 +11,15 @@ on Windows run `python -m api.main`, or pass `--loop asyncio.SelectorEventLoop` 
 
 import asyncio
 import logging
+import os
 from contextlib import asynccontextmanager
 
 import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import text
 
 import core.db  # noqa: F401  (applies the Windows event loop policy before any loop exists)
 from api.analyst import Analyst
@@ -26,7 +30,12 @@ from core.db import make_engine
 from core.planner import live_generate
 from core.settings import Settings
 
+# Uvicorn configures only its own loggers; without this the Analyst, Evaluator and API logs
+# (INFO) would not show on Render. A no-op if logging is already configured.
+logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("parakh.api")
+
+READY_TIMEOUT_S = 3.0
 
 
 def create_app(
@@ -51,6 +60,7 @@ def create_app(
         app.state.gateway = gateway or LiveKitGateway(settings)
         app.state.generate = generate or live_generate(settings.live_model)
         stop, tasks = asyncio.Event(), []
+        app.state.consumers = []
         # Two separate consumers in this process. Neither is called by the voice agent, which never
         # waits for them: the Analyst writes only the ledger, the Evaluator only `evaluations`.
         if start_analyst:
@@ -61,6 +71,7 @@ def create_app(
                 tpm=settings.analyst_tpm,
             )
             tasks.append(asyncio.create_task(analyst.run(stop), name="analyst"))
+            app.state.consumers.append("analyst")
         if start_evaluator and (evaluate_generate or settings.groq_api_key):
             evaluator = Evaluator(
                 app.state.db,
@@ -68,8 +79,10 @@ def create_app(
                 settings.eval_model,
             )
             tasks.append(asyncio.create_task(evaluator.run(stop), name="evaluator"))
+            app.state.consumers.append("evaluator")
         elif start_evaluator:
             logger.warning("evaluator_disabled reason=no_groq_api_key; evaluate jobs stay queued")
+        logger.info("api_started consumers=%s", ",".join(app.state.consumers) or "none")
         try:
             yield
         finally:
@@ -90,6 +103,24 @@ def create_app(
         allow_headers=["Authorization", "Content-Type"],
     )
     app.include_router(router)
+
+    @app.get("/healthz", include_in_schema=False)
+    async def healthz() -> dict:
+        """Liveness for the platform. Static: no database, no configuration, nothing sensitive."""
+        return {"status": "ok"}
+
+    @app.get("/readyz", include_in_schema=False)
+    async def readyz():
+        """Readiness: can this process reach its database? Answers only ready or unavailable."""
+        try:
+            async with asyncio.timeout(READY_TIMEOUT_S):
+                async with app.state.db.connect() as conn:
+                    await conn.execute(text("SELECT 1"))
+        except Exception as exc:
+            logger.warning("not_ready error=%s", type(exc).__name__)
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return {"status": "ready"}
+
     return app
 
 

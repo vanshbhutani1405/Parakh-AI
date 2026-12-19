@@ -151,3 +151,80 @@ npm run dev                                           # http://localhost:3000
 ```
 
 Run the API with `python -m api.main` and keep `WEB_ORIGIN=http://localhost:3000` in `.env` (CORS and invite links). Recruiters sign in at `/` with the recruiter token (kept in `sessionStorage` only). Invites open `/lobby#<secret>`; the secret is moved to `sessionStorage` and removed from the address bar. Microphone, join token and LiveKit connection happen only after explicit consent.
+
+## Phase 8: Architecture page and deployment preparation
+
+Nothing below has been deployed. These are the prepared files and the steps to follow.
+
+### Architecture page
+
+`/architecture` is a public page in the Next.js app. It shows `architecture.png` and Mermaid diagrams. Place the image in the repo root, then copy it:
+
+```powershell
+Copy-Item architecture.png web/public/architecture.png
+```
+
+If the file is missing the page shows a notice instead of the image.
+
+### Target layout
+
+| Part | Host | Prepared file |
+| --- | --- | --- |
+| Web app | Vercel (root directory `web`) | `web/.env.example` |
+| API plus Analyst/Evaluator consumers | Render web service | `render.yaml` |
+| Agent worker | LiveKit Cloud | `Dockerfile`, `.dockerignore` |
+| Database | Supabase Postgres | `migrations/` |
+
+### Environment variables
+
+Never commit real values. Names only:
+
+| Variable | API | Agent | Web | Notes |
+| --- | --- | --- | --- | --- |
+| `DATABASE_URL` | yes | yes | no | Use the Supabase transaction pooler (port 6543, `*.pooler.supabase.com`). The direct host `db.<ref>.supabase.co` is IPv6-only and fails from IPv4-only hosts. |
+| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | yes | yes | no | Confirm whether LiveKit Cloud injects these for the agent. |
+| `LIVE_MODEL`, `AGENT_NAME` | yes | yes | no | `AGENT_NAME` must be identical on both sides. |
+| `GNANI_API_KEY`, `GNANI_STT_MODEL`, `GNANI_TTS_MODEL`, `GNANI_VOICE` | no | yes | no | |
+| `RECRUITER_TOKEN`, `WEB_ORIGIN`, `CONSENT_VERSION` | yes | no | no | `WEB_ORIGIN` is the exact Vercel https origin, no trailing slash. It is the only CORS origin and the invite link base. |
+| `GROQ_API_KEY`, `EVAL_MODEL`, `ANALYST_*` | yes | no | no | Without `GROQ_API_KEY` the Evaluator stays off and the API still runs. |
+| `NEXT_PUBLIC_API_URL` | no | no | yes | Public API base URL. The only variable the web app reads. |
+| `LOG_LEVEL` | optional | | | Default `INFO`. |
+
+### 1. Database (Supabase)
+
+Review the SQL offline first:
+
+```powershell
+python -m alembic -c migrations/alembic.ini upgrade head --sql
+```
+
+Apply it with a session or direct connection (not the transaction pooler), from a network that can reach it:
+
+```powershell
+python -m alembic -c migrations/alembic.ini upgrade head
+```
+
+The migration is not part of the Render start command, so a deploy never changes the schema on its own.
+
+### 2. API (Render)
+
+Create a Blueprint from `render.yaml`. Fill in the secrets marked `sync: false`. Use an always-on plan, because the Analyst and Evaluator consumers run inside the API process. Start command: `uvicorn api.main:app --host 0.0.0.0 --port $PORT`. Health checks:
+
+- `GET /healthz` is liveness only.
+- `GET /readyz` runs `SELECT 1` and returns 503 when the DB is unreachable. Neither returns details.
+
+Locally on Windows use `python -m api.main`. It selects the event loop psycopg needs. Linux does not need it.
+
+### 3. Agent (LiveKit Cloud)
+
+The `Dockerfile` builds from the repo root and copies only `agent/` and `core/`. Create and deploy with the `lk agent` commands, and pass the agent variables above as secrets. Check `lk agent create --help` for the exact flags. The agent does not depend on the API process.
+
+### 4. Web (Vercel)
+
+Import the repo, set the root directory to `web`, and set `NEXT_PUBLIC_API_URL`. Then set `WEB_ORIGIN` on Render to the resulting origin.
+
+### Not yet verified
+
+- The Docker image build and the hosted deploys have not been run.
+- A startup against Supabase from a real deploy host has not been run.
+- The Analyst's coverage is not fed into the Director. That is a known limitation.

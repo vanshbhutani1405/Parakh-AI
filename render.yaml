@@ -1,0 +1,43 @@
+# Render Blueprint for the Parakh AI API. Nothing deploys until you create the Blueprint in Render.
+# Secrets are declared with `sync: false`: Render asks for them in the dashboard and they never live in git.
+#
+# The API process also runs the Analyst and Evaluator background consumers, so use an always-on plan
+# (starter or above). A free instance sleeps and would stop analysing and evaluating.
+services:
+  - type: web
+    name: parakh-api
+    runtime: python
+    plan: starter
+    buildCommand: pip install --no-cache-dir -r requirements.lock
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    autoDeploy: false
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: DATABASE_URL
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: LIVE_MODEL
+        sync: false
+      - key: AGENT_NAME
+        sync: false
+      - key: WEB_ORIGIN
+        sync: false
+      - key: RECRUITER_TOKEN
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: CONSENT_VERSION
+        value: v1
+      - key: EVAL_MODEL
+        value: openai/gpt-oss-120b
+      - key: ANALYST_RPM
+        value: "20"
+      - key: ANALYST_TPM
+        value: "20000"

@@ -5,7 +5,7 @@ import { useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 
 export function Logo({ href = "/dashboard" }: { href?: string }) {
   return (
-    <Link href={href} className="inline-flex items-center gap-2.5 rounded-lg" aria-label="Parakh AI home">
+    <Link href={href} className="inline-flex items-center gap-2.5 whitespace-nowrap rounded-lg" aria-label="Parakh AI home">
       <span className="grid h-8 w-8 place-items-center rounded-[10px] bg-brand-600 shadow-sm" aria-hidden>
         <svg width="18" height="18" viewBox="0 0 18 18" fill="none">
           <rect x="2" y="7" width="2.6" height="4" rx="1.3" fill="#fff" />
