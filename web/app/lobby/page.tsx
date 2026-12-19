@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, candidate, errorMessage } from "@/lib/api";
+import { startAfterConsent } from "@/lib/consent-flow";
 import { fmtMinutes } from "@/lib/format";
 import { inviteSecret } from "@/lib/session";
 import type { CandidateDetails, JoinResponse } from "@/lib/types";
@@ -24,6 +25,7 @@ export default function Lobby() {
   const [secret, setSecret] = useState<string | null>(null);
   const [agreed, setAgreed] = useState(false);
   const [step, setStep] = useState<"mic" | "join" | null>(null);
+  const [consentSaved, setConsentSaved] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -62,32 +64,38 @@ export default function Lobby() {
   const onFinished = useCallback((how: "ended" | "completed") => setScreen({ kind: "done", how }), []);
 
   async function start(details: CandidateDetails) {
-    if (!agreed || !secret) return; // no consent, no microphone, no token, no connection
+    if (!agreed || !secret) return; // no agreement, no join, no token, no microphone, no connection
     setProblem(null);
-    try {
-      setStep("mic");
-      // Permission only; the stream is released at once and LiveKit opens its own after joining.
-      const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
-      probe.getTracks().forEach((t) => t.stop());
-    } catch {
-      setStep(null);
-      setProblem("Microphone access is needed for a spoken interview. Allow it in your browser's site settings, then try again. Nothing has been started.");
-      return;
+    setStep("join");
+    // Order matters: the API persists consent inside join, and only after it succeeds is the browser
+    // asked for the microphone. A retry repeats join, which is idempotent on the server.
+    const result = await startAfterConsent({
+      join: async () => {
+        const j = await candidate.join(secret, details.disclosure_version);
+        setConsentSaved(true);
+        return j;
+      },
+      requestMicrophone: async () => {
+        setStep("mic");
+        // Permission only; the stream is released at once and LiveKit opens its own after this.
+        const probe = await navigator.mediaDevices.getUserMedia({ audio: true });
+        probe.getTracks().forEach((t) => t.stop());
+      },
+    });
+    setStep(null);
+    if (result.kind === "ready") return setScreen({ kind: "live", details, join: result.join });
+    if (result.kind === "mic_denied") {
+      return setProblem(
+        "Your agreement is saved, but the interview needs microphone access. Allow it in your browser's site settings, then try again. Nothing has connected yet.",
+      );
     }
-    try {
-      setStep("join");
-      const join = await candidate.join(secret, details.disclosure_version);
-      setScreen({ kind: "live", details, join });
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 410) return setScreen({ kind: "expired" });
-      if (e instanceof ApiError && e.status === 401) return setScreen({ kind: "invalid" });
-      if (e instanceof ApiError && e.status === 409) {
-        setProblem(`${e.message}.`);
-        void load();
-      } else setProblem(errorMessage(e));
-    } finally {
-      setStep(null);
-    }
+    const e = result.error;
+    if (e instanceof ApiError && e.status === 410) return setScreen({ kind: "expired" });
+    if (e instanceof ApiError && e.status === 401) return setScreen({ kind: "invalid" });
+    if (e instanceof ApiError && e.status === 409) {
+      setProblem(`${e.message}.`);
+      void load();
+    } else setProblem(errorMessage(e));
   }
 
   function decline() {
@@ -139,10 +147,10 @@ export default function Lobby() {
                 </li>
               ))}
             </ul>
-            <p className="mt-4 text-sm text-ink-500">Find a quiet place and use headphones if you can. Your browser will ask for microphone access only after you agree below.</p>
+            <p className="mt-4 text-sm text-ink-500">Find a quiet place and use headphones if you can. Your browser will ask for microphone access only after you agree below and your agreement is saved.</p>
 
             <label className="mt-6 flex cursor-pointer items-start gap-3 rounded-xl border border-ink-200 bg-surface p-4">
-              <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer accent-brand-600" />
+              <input type="checkbox" checked={agreed} disabled={consentSaved} onChange={(e) => setAgreed(e.target.checked)} className="mt-0.5 h-5 w-5 shrink-0 cursor-pointer accent-brand-600" />
               <span className="text-sm text-ink-900">I have read this, and I agree to take this interview with an AI interviewer and to have my spoken answers processed and stored as a transcript as described.</span>
             </label>
 
@@ -150,9 +158,9 @@ export default function Lobby() {
 
             <div className="mt-6 flex flex-col gap-3 sm:flex-row">
               <Button className="flex-1" disabled={!agreed || step !== null} loading={step !== null} onClick={() => start(screen.details)}>
-                {step === "mic" ? "Waiting for microphone permission" : step === "join" ? "Joining" : "I agree, start the interview"}
+                {step === "mic" ? "Waiting for microphone permission" : step === "join" ? "Joining" : consentSaved ? "Allow microphone and try again" : "I agree, start the interview"}
               </Button>
-              <Button variant="secondary" disabled={step !== null} onClick={decline}>Decline</Button>
+              {!consentSaved && <Button variant="secondary" disabled={step !== null} onClick={decline}>Decline</Button>}
             </div>
           </section>
         )}
