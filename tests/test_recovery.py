@@ -180,6 +180,19 @@ class InterviewRunTest(RunCase):
         await self.assert_rebuild_matches()
 
 
+class TimingLogTest(RunCase):
+    async def test_writes_and_the_reply_path_session_read_log_durations_only(self) -> None:
+        run = await self.open()
+        with self.assertLogs("parakh.recovery", "INFO") as logs:
+            await self.answer(run, "t1", "SECRET_ANSWER_TEXT")
+        text = "\n".join(logs.output)
+        self.assertRegex(text, r"db_write kind=answer write_ms=\d+")
+        self.assertRegex(text, r"db_write kind=reply_planned write_ms=\d+")
+        self.assertRegex(text, r"db_get_session get_session_ms=\d+")
+        self.assertNotIn("SECRET_ANSWER_TEXT", text)
+        self.assertNotIn(str(self.sid), text)
+
+
 class OwnershipLossTest(RunCase):
     async def test_superseded_agent_stops_output(self) -> None:
         old = await self.open("agent-a")

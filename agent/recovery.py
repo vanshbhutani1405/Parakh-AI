@@ -656,7 +656,11 @@ class InterviewRun:
 
     async def _reply(self, turn_seq: int, turn_id: str) -> None:
         after_reminder, self._after_reminder = self._after_reminder, False
-        record = await store.get_session(self.db, self.session_id)
+        started = time.monotonic()
+        try:
+            record = await store.get_session(self.db, self.session_id)
+        finally:
+            logger.info("db_get_session get_session_ms=%d", round((time.monotonic() - started) * 1000))
         if record.stop_requested:
             await self._finish(d.stop(self.state.director, self.clock()))
             return
@@ -773,11 +777,15 @@ class InterviewRun:
         if self.stopped:
             return None
         async with self._write_lock:
+            started = time.monotonic()
             try:
                 result = await store.append_event(self.db, self.session_id, self.owner, self.version, event, state)
             except (store.NotOwner, store.VersionConflict, store.SessionCompleted) as exc:
                 self._lose(type(exc).__name__)
                 return None
+            finally:
+                # Duration and event kind only: no text, parameters or identifiers.
+                logger.info("db_write kind=%s write_ms=%d", event.kind, round((time.monotonic() - started) * 1000))
             if not result.replayed:
                 self.version, self.state = result.version, state
             return result

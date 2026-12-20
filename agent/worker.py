@@ -19,7 +19,7 @@ from livekit.agents.voice import SpeechHandle, events, room_io
 from livekit.plugins import silero
 
 from agent.recovery import InterviewRun, ReplyStatus
-from agent.voice import TimedAgent, build_session, require_env
+from agent.voice import TimedAgent, build_session, prepare_tls, require_env
 from core import store
 from core.db import make_engine
 from core.prompts import INTERVIEWER_INSTRUCTIONS
@@ -63,6 +63,7 @@ FIXTURE_KEYTERMS = [
 
 def prewarm(proc: JobProcess) -> None:
     proc.userdata["vad"] = silero.VAD.load()
+    prepare_tls()  # certificate loading is slow; do it here, never on the event loop
 
 
 env = require_env()

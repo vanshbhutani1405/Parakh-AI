@@ -7,6 +7,8 @@ import asyncio
 import contextvars
 import logging
 import os
+import ssl
+import threading
 import time
 from collections.abc import AsyncIterable
 
@@ -70,6 +72,52 @@ _reply_stats: contextvars.ContextVar[dict[str, int] | None] = contextvars.Contex
 """Per-reply counters, inherited by the per-sentence synthesis tasks."""
 
 
+_tls_context: ssl.SSLContext | None = None
+_tls_lock = threading.Lock()
+_tls_for_request: contextvars.ContextVar[ssl.SSLContext | None] = contextvars.ContextVar(
+    "parakh_tls_for_request", default=None
+)
+"""Set only while a Timbre request runs, so the connect shim below touches nothing else."""
+
+
+def prepare_tls() -> ssl.SSLContext:
+    """Build the process-wide TLS context once and install the connect shim.
+
+    Loading the system certificate store takes hundreds of milliseconds on Windows. asyncio does it
+    synchronously on the event loop for every `wss://` connection that does not bring a context, which
+    stalls audio and VAD. Call this from `prewarm()`, which runs off the event loop. Safe to repeat.
+    """
+    global _tls_context
+    with _tls_lock:
+        if _tls_context is None:
+            _tls_context = ssl.create_default_context()
+        _install_connect_shim()
+        return _tls_context
+
+
+def _install_connect_shim() -> None:
+    """Make `websockets.connect` default to the shared context, only inside a Timbre request.
+
+    The Gnani plugin calls `websockets.connect(url, ...)` with no `ssl` argument and offers no hook, so
+    this is the smallest way to pass one without copying its connection code. An explicit `ssl=`
+    is never overridden, and outside a Timbre request the call is unchanged.
+    """
+    import websockets
+
+    real = websockets.connect
+    if getattr(real, "_parakh_tls_shim", False):
+        return
+
+    def connect(*args, **kwargs):
+        context = _tls_for_request.get()
+        if context is not None and "ssl" not in kwargs:
+            kwargs["ssl"] = context
+        return real(*args, **kwargs)
+
+    connect._parakh_tls_shim = True  # type: ignore[attr-defined]
+    websockets.connect = connect
+
+
 class _TimedWebSocketStream(gnani_tts.WebSocketChunkedStream):
     """One Timbre WebSocket request per sentence, logged with socket lifetime."""
 
@@ -81,6 +129,7 @@ class _TimedWebSocketStream(gnani_tts.WebSocketChunkedStream):
         opened = time.monotonic()
         outcome = "error"
         logger.info("tts_socket_open active=%d chars=%d", cls.active, _nonspace(self._input_text))
+        token = _tls_for_request.set(_tls_context)
         try:
             await super()._run(output_emitter)
             outcome = "complete"
@@ -88,6 +137,7 @@ class _TimedWebSocketStream(gnani_tts.WebSocketChunkedStream):
             outcome = "cancelled"
             raise
         finally:
+            _tls_for_request.reset(token)
             cls.active -= 1
             stats = _reply_stats.get()
             if stats is not None and outcome == "complete":
