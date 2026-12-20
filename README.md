@@ -1,234 +1,183 @@
+<div align="center">
+
 # Parakh AI
 
-AI voice technical screen. The locked specification is [FINAL_ARCHITECTURE.md](FINAL_ARCHITECTURE.md).
+**An AI voice interviewer that runs the first technical screen, then hands recruiters evidence they can check.**
 
-## Setup
+<p>
+  <img alt="Python 3.11" src="https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white">
+  <img alt="FastAPI" src="https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white">
+  <img alt="Next.js 15" src="https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white">
+  <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-3178C6?logo=typescript&logoColor=white">
+  <img alt="LiveKit" src="https://img.shields.io/badge/LiveKit-Agents-1F2937">
+  <img alt="PostgreSQL" src="https://img.shields.io/badge/PostgreSQL-Supabase-4169E1?logo=postgresql&logoColor=white">
+  <img alt="Status" src="https://img.shields.io/badge/status-MVP-blue">
+</p>
 
-```powershell
-.\venv\Scripts\python.exe -m pip install -r requirements.lock
-Copy-Item .env.example .env
-.\venv\Scripts\python.exe -m livekit.agents download-files
+[What it is](#what-is-parakh-ai) · [Capabilities](#key-capabilities) · [How it works](#how-it-works) · [Stack](#technology-stack) · [Get started](#getting-started) · [Deployment](#deployment) · [Security](#security-and-privacy) · [**Architecture →**](ARCHITECTURE.md)
+
+<br>
+
+<img src="architecture.png" alt="Parakh AI system architecture" width="900">
+
+<sub>Design-time overview. The current evaluator runs one pass, not two. See <a href="ARCHITECTURE.md#8-evaluation-and-scoring">ARCHITECTURE.md</a> for the implemented system.</sub>
+
+</div>
+
+---
+
+## What is Parakh AI?
+
+Early technical screens take engineering time and are hard to compare between candidates. Parakh AI runs that first conversation by voice, against the same recruiter-defined criteria every time, and returns a report in which every score points at something the candidate actually said.
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Recruiter**
+1. Enter a role, a job description and 3–6 criteria.
+2. Review the generated plan: questions, concepts to listen for, scoring anchors.
+3. Send a one-time invite link.
+4. Read the report: scores, exact quotes with context, flags, full transcript.
+5. Record the decision: advance or reject.
+
+</td>
+<td width="50%" valign="top">
+
+**Candidate**
+1. Open the link and read who processes their data.
+2. Consent. Nothing connects before this.
+3. Allow the microphone and talk to an AI interviewer for the planned duration.
+4. Can end the interview at any time.
+
+No account and no app to install.
+
+</td>
+</tr>
+</table>
+
+## Key capabilities
+
+| | |
+| --- | --- |
+| **Real-time voice interviews** | Streaming speech recognition, sentence-level speech synthesis, barge-in handling and silence prompts. |
+| **Structured planning** | The job description becomes an immutable plan: ordered criteria, a core question and fallback probes for each, and five behavioural scoring anchors. |
+| **Adaptive follow-ups** | The interviewer can probe a vague answer, clarify, or steer back, within strict limits. |
+| **Controlled progression** | A deterministic Python Director owns timing, question order, probe limits and termination. The language model only proposes. |
+| **Evidence-based evaluation** | After the interview a model scores the transcript. Python then rejects any score that lacks an exact candidate quote. Unsupported criteria stay unassessed. |
+| **Human-owned decisions** | Reports are advisory. The advance/reject decision is saved only by a recruiter. |
+
+## How it works
+
+```mermaid
+flowchart LR
+    R["Recruiter"] --> W["Next.js app"]
+    C["Candidate"] --> W
+    W -->|"HTTPS"| A["FastAPI"]
+    C <-->|"WebRTC"| L["LiveKit Cloud"]
+    L <--> G["Agent worker"]
+    G <--> V["Gnani speech, LiveKit Inference LLM"]
+    A --> D[("Postgres")]
+    G --> D
+    A -.->|"after the interview"| E["Evaluation"]
 ```
 
-Fill in the secrets in `.env`. Never commit it. The agent needs `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `LIVE_MODEL`, `AGENT_NAME`, `GNANI_API_KEY`, `GNANI_STT_MODEL`, `GNANI_TTS_MODEL` and `GNANI_VOICE`. It refuses to start and names any that are missing.
+The agent worker runs the live conversation and records every turn. The API creates plans, invites and rooms, and evaluates finished interviews in the background. Details, sequence diagrams and data model: [ARCHITECTURE.md](ARCHITECTURE.md).
 
-## Phase 1 voice prototype
+## Technology stack
 
-Start the agent, then the local harness, each in its own terminal:
+| Layer | Technology |
+| --- | --- |
+| **Frontend** | Next.js 15 (App Router), React 19, TypeScript, Tailwind CSS, `livekit-client`, Mermaid (architecture page) |
+| **Backend** | Python 3.11, FastAPI, Uvicorn, Pydantic v2, SQLAlchemy 2 (async), Alembic |
+| **Voice** | LiveKit Cloud and LiveKit Agents, Silero VAD, LiveKit turn detection, Gnani Prisma (STT) and Timbre (TTS) |
+| **AI / LLM** | Live and planning model through LiveKit Inference (`LIVE_MODEL`, baseline `google/gemma-4-31b-it`); evaluator on Groq (`EVAL_MODEL`, default `openai/gpt-oss-120b`) |
+| **Database** | PostgreSQL on Supabase, psycopg 3 |
+| **Deployment** | Vercel (web), Render (API), LiveKit Cloud (agent, Docker image), Supabase (database) |
 
-```powershell
-.\venv\Scripts\python.exe -m agent.worker dev
+## Project structure
+
+```text
+.
+├── agent/        Voice agent: worker entrypoint, Director, voice pipeline, session recovery
+├── api/          FastAPI app: routes, auth, LiveKit dispatch, Analyst and Evaluator consumers, job queue
+├── core/         Shared: schema, store (transactions), plan contract, prompts, scoring, settings
+├── migrations/   Alembic revisions
+├── web/          Next.js app: recruiter console, candidate lobby and room, /architecture
+├── tests/        Unit and in-process tests, plus a local voice harness
+├── Dockerfile    Agent worker image (agent/ and core/ only)
+├── render.yaml   Render blueprint for the API
+├── ARCHITECTURE.md
+└── FINAL_ARCHITECTURE.md   Original build brief
 ```
 
-```powershell
-.\venv\Scripts\python.exe -m tests.harness.server
-```
+## Getting started
 
-Open http://127.0.0.1:8787 in Chrome or Edge, click **Connect and speak**, and allow the microphone. The harness server binds to 127.0.0.1 only. It creates a fresh room, dispatches `AGENT_NAME` once, and returns a 10-minute token that can join only that room and publish only a microphone. API secrets never reach the browser.
+**Prerequisites:** Python 3.11, Node.js 22 with npm, a PostgreSQL database (Supabase pooler URL), a LiveKit Cloud project, a Gnani API key, a Groq API key.
 
-Scripted real-provider test (16-bit mono WAV clips; prints timings only):
+**1. Backend**
 
 ```powershell
-.\venv\Scripts\python.exe -m tests.harness.voice_e2e answer1.wav interrupt.wav answer2.wav
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.lock
+Copy-Item .env.example .env        # then fill in values; never commit .env
+.\.venv\Scripts\python.exe -m livekit.agents download-files
 ```
 
-Offline unit tests:
+On Linux or macOS use `.venv/bin/python` and `cp .env.example .env`.
+
+**2. Database** (review first with `--sql`, then apply with a session or direct connection)
 
 ```powershell
-.\venv\Scripts\python.exe -m unittest tests.test_sentence_tts -v
+.\.venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head --sql
+.\.venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head
 ```
 
-## Phase 2 Director
-
-`agent/director.py` is a deterministic interview state machine. It uses pure functions over a frozen `Snapshot`, the immutable `core.plan.InterviewPlan` and a caller-supplied `now`. It calls no model, LiveKit, HTTP or database. The interviewer LLM only proposes an action prefix and an utterance; the Director validates both and decides what is said.
+**3. Run**
 
 ```powershell
-.\venv\Scripts\python.exe -m unittest tests.test_director tests.test_sentence_tts -v
+.\.venv\Scripts\python.exe -m api.main          # API on :8000 (Windows-safe entry)
+.\.venv\Scripts\python.exe -m agent.worker dev  # voice agent
+cd web; npm install; npm run dev               # web on :3000
 ```
 
-`core/prompts.py` holds the interviewer contract: fixed instructions, plus the per-turn input that `director.interviewer_input` builds (role facts, current question, `listen_for`, last six turns, allowed actions, time left, probes left, latest coverage; never anchors). `agent/worker.py` still uses its Phase 1 fixture prompt until the Director is wired in.
+On Linux the API can also be started with `uvicorn api.main:app --host 0.0.0.0 --port 8000`.
 
-Values set by the spec: 30 s closing reserve, one probe per criterion, at least 60 s per criterion plus 45 s for opening and closing, 3 to 6 criteria, 5 to 30 minutes. Values chosen here, because the spec gives none: `PROBE_MIN_S = 30`, `CANDIDATE_QA_MIN_S = 60` and `MAX_UTTERANCE_WORDS = 60`.
+**4. Configure the web app.** Copy `web/.env.example` to `web/.env.local`. It holds only `NEXT_PUBLIC_API_URL`.
 
-## Phase 3 Persistence
+**Environment.** [`.env.example`](.env.example) lists every variable with comments (LiveKit, models, Gnani, `RECRUITER_TOKEN`, `WEB_ORIGIN`, `GROQ_API_KEY`). `RECRUITER_TOKEN` is the sign-in secret for the recruiter console.
 
-- `core/db.py` holds the schema: six tables in the private `parakh` Postgres schema.
-- `migrations/` holds the Alembic revision.
-- `core/store.py` holds the transactions.
-- `agent/recovery.py` holds the persisted session state and the resume rules.
-
-Apply the schema once `DATABASE_URL` is set. Use the Supabase pooler URL with the `postgresql+psycopg://` scheme.
+**Tests** (no provider calls; SQLite unless `TEST_DATABASE_URL` is set)
 
 ```powershell
-.\venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head
+.\.venv\Scripts\python.exe -m unittest tests.test_director tests.test_store tests.test_recovery tests.test_scoring tests.test_analyst tests.test_evaluator tests.test_api
+cd web; npm test; npm run typecheck
 ```
 
-Preview the SQL without connecting:
+## Deployment
 
-```powershell
-.\venv\Scripts\python.exe -m alembic -c migrations/alembic.ini upgrade head --sql
-```
-
-Run the tests:
-
-```powershell
-.\venv\Scripts\python.exe -m unittest tests.test_store tests.test_director tests.test_sentence_tts -v
-```
-
-The persistence tests run the real store code on a temporary SQLite database. With `TEST_DATABASE_URL` set to a disposable Postgres database, they run in a throwaway schema there, including a row-lock concurrency test. Never point it at production.
-
-**Agent wiring:**
-- A dispatch whose metadata is a session ID runs the persisted interview (`InterviewRun` in `agent/recovery.py`).
-- A dispatch without metadata runs the Phase 1 fixture interview, unchanged.
-- A session needs an interview and session row first. Phase 4 creates these, along with the dispatch.
-
-`rebuild()` reconstructs session state from the event history. The agent uses it when the stored snapshot is unusable.
-
-```powershell
-.\venv\Scripts\python.exe -m unittest tests.test_recovery tests.test_store tests.test_director tests.test_sentence_tts -v
-```
-
-**Windows note:** Smart App Control blocks the compiled modules of SQLAlchemy and psycopg.
-- **SQLAlchemy:** the Windows venv uses SQLAlchemy's official pure-Python wheel of the same version (`pip install --force-reinstall --no-deps --only-binary=:all: --platform any sqlalchemy==2.1.10`). A plain `pip install -r requirements.lock` on Windows brings the blocked build back.
-- **psycopg:** it cannot load on Windows at all. Run migrations and Postgres tests from Linux or WSL, or in deployment.
-
-## Phase 4 API
-
-`api/` is the FastAPI service (`/v1`): recruiter routes (create interview, list, create invite) and candidate routes (details, join, end). Recruiter routes need `Authorization: Bearer $RECRUITER_TOKEN`; candidate routes take the invite secret from the URL fragment as the bearer. `core/planner.py` turns role, JD, criteria and duration into a validated plan through the live model.
-
-Run locally. On Windows use the module entry, because Uvicorn's CLI builds its own event loop and ignores the selector policy psycopg needs. On Linux or Render use the plain command from the spec.
-
-```powershell
-.\.venv\Scripts\python.exe -m api.main
-```
-
-```powershell
-uvicorn api.main:app --host 0.0.0.0 --port $PORT
-```
-
-Tests (in-process, SQLite, fake LiveKit and planner):
-
-```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_api -v
-```
-
-## Engineering notes
-
-### Sentence-level Timbre synthesis (livekit-agents 1.9.6, livekit-plugins-gnani 1.9.6)
-
-- In livekit-agents 1.9 a `SynthesizeStream` carries one segment. Text pushed after its first flush is ignored with a deprecation warning. This is SDK-wide, not Gnani-specific. The Phase 0 note that the Gnani `stream()` drops text after the first flush is this contract.
-- AgentSession never flushes mid-reply. It splits LLM output at `FlushSentinel` into separate segments and opens a new stream for each, and the default `tts_node` pushes all chunks and then calls `end_input()` once. So no reply text is dropped. Measured live: every reply logged `input_chars == synth_chars`.
-- The Gnani plugin's own `stream()` waits for the whole reply and sends it as one request, so speech cannot start until the LLM finishes. The agent therefore wraps Gnani TTS in `tts.StreamAdapter`. The adapter splits text into sentences with blingfire and awaits one `synthesize()` call per sentence, in order. Each call opens one Timbre WebSocket (`synthesize_method="websocket"`), so at most one Timbre socket is open per reply (measured maximum: 1).
-- Known risk: if a sentence's WebSocket fails after sending some audio, the SDK retry re-synthesizes that sentence, and `StreamAdapter` forwards both attempts. That would repeat part of a sentence. This has not been observed.
-
-### Barge-in and cancellation (measured live)
-
-- Interruptions use the SDK defaults: the adaptive detector on LiveKit Cloud, with `resume_false_interruption=True` and `false_interruption_timeout=2.0`. When the candidate speaks, playout is paused at once and the agent switches to listening. Synthesis continues in the background so a cough can resume the sentence. When a Prisma final confirms a real interruption, the speech is marked interrupted, its tasks are cancelled and the buffer is cleared. No agent audio reached the client after the pause in any test run.
-- The SDK disables interruptions for the first 3 seconds of the agent's first speech while echo cancellation warms up (`aec_warmup_duration`).
-- Cancelling a Timbre request mid-synthesis sends no provider message. The socket is closed, and it took 1.08 to 1.23 seconds to close in live tests (n=5), not 10 seconds. Late frames are discarded because the stream has no consumer.
-
-### Voice
-
-`GNANI_VOICE=Pranav` with `timbre-v2.5` and `language="en-IN"` synthesized successfully on this account (36 sentence requests).
-
-### Windows Smart App Control blocks the live LLM
-
-On this machine Smart App Control is in enforce mode and blocks the unsigned native module `jiter` (Code Integrity event 3077). The `openai` SDK imports `jiter`, and LiveKit Inference uses that SDK for streaming chat, so every LLM call fails before any request is sent. Run the agent where this policy does not apply (for example Linux, WSL or LiveKit Cloud), or change the policy on this machine.
-
-## Phase 5 and 6: Analyst and Evaluator
-
-`python -m api.main` also starts two background consumers. The Analyst writes criterion-linked evidence to `ledger_entries`. After a session completes, the Evaluator makes **one** `EVAL_MODEL` call on Groq (MVP: single-pass, no longer cross-checked by an independent second pass; needs `GROQ_API_KEY`; without it evaluate jobs wait in the queue), verifies every quote, speaker and claim type in Python and stores one advisory evaluation. A score that fails verification is left unresolved for human review. A failed job can be returned to the queue with `python -m api.requeue <session_id> [--apply]` (dry run by default). Read it with `GET /v1/sessions/{id}` (recruiter token). No hiring decision is made automatically.
-
-## Phase 7: Web app
-
-`web/` is the Next.js (App Router, TypeScript, Tailwind) frontend. It is a client of the FastAPI API only.
-
-```powershell
-cd web
-npm install
-$env:NEXT_PUBLIC_API_URL = "http://localhost:8000"   # optional; this is the default
-npm run dev                                           # http://localhost:3000
-```
-
-Run the API with `python -m api.main` and keep `WEB_ORIGIN=http://localhost:3000` in `.env` (CORS and invite links). Recruiters sign in at `/` with the recruiter token (kept in `sessionStorage` only). Invites open `/lobby#<secret>`; the secret is moved to `sessionStorage` and removed from the address bar. Microphone, join token and LiveKit connection happen only after explicit consent.
-
-## Phase 8: Architecture page and deployment preparation
-
-Nothing below has been deployed. These are the prepared files and the steps to follow.
-
-### Architecture page
-
-`/architecture` is a public page in the Next.js app. It shows `architecture.png` and Mermaid diagrams. Place the image in the repo root, then copy it:
-
-```powershell
-Copy-Item architecture.png web/public/architecture.png
-```
-
-If the file is missing the page shows a notice instead of the image.
-
-### Target layout
-
-| Part | Host | Prepared file |
+| Service | Host | Configuration |
 | --- | --- | --- |
-| Web app | Vercel (root directory `web`) | `web/.env.example` |
-| API plus Analyst/Evaluator consumers | Render web service | `render.yaml` |
-| Agent worker | LiveKit Cloud | `Dockerfile`, `.dockerignore` |
-| Database | Supabase Postgres | `migrations/` |
+| Web | Vercel, root directory `web` | `NEXT_PUBLIC_API_URL` |
+| API and background consumers | Render, always-on web service | [`render.yaml`](render.yaml), health check `/healthz` |
+| Agent worker | LiveKit Cloud | [`Dockerfile`](Dockerfile), `python -m agent.worker start` |
+| Database | Supabase Postgres | Alembic migrations, applied manually |
 
-### Environment variables
+Set `WEB_ORIGIN` on the API to the exact web origin (no trailing slash), and use the same `AGENT_NAME` for the API and the agent. The API process also runs the Analyst and Evaluator, so it must not sleep. The repository documents no public URLs. See [ARCHITECTURE.md](ARCHITECTURE.md#11-deployment-architecture) for the full arrangement and migration workflow.
 
-Never commit real values. Names only:
+## Security and privacy
 
-| Variable | API | Agent | Web | Notes |
-| --- | --- | --- | --- | --- |
-| `DATABASE_URL` | yes | yes | no | Use the Supabase transaction pooler (port 6543, `*.pooler.supabase.com`). The direct host `db.<ref>.supabase.co` is IPv6-only and fails from IPv4-only hosts. |
-| `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` | yes | yes | no | Confirm whether LiveKit Cloud injects these for the agent. |
-| `LIVE_MODEL`, `AGENT_NAME` | yes | yes | no | `AGENT_NAME` must be identical on both sides. |
-| `GNANI_API_KEY`, `GNANI_STT_MODEL`, `GNANI_TTS_MODEL`, `GNANI_VOICE` | no | yes | no | |
-| `RECRUITER_TOKEN`, `WEB_ORIGIN`, `CONSENT_VERSION` | yes | no | no | `WEB_ORIGIN` is the exact Vercel https origin, no trailing slash. It is the only CORS origin and the invite link base. |
-| `GROQ_API_KEY`, `EVAL_MODEL`, `ANALYST_*` | yes | no | no | Without `GROQ_API_KEY` the Evaluator stays off and the API still runs. |
-| `NEXT_PUBLIC_API_URL` | no | no | yes | Public API base URL. The only variable the web app reads. |
-| `LOG_LEVEL` | optional | | | Default `INFO`. |
+- **Consent first.** The candidate sees the disclosure and agrees before any room, token or microphone prompt. Consent time and version are stored.
+- **No audio stored by this application.** The agent runs with recording off. Transcripts are stored in PostgreSQL until a recruiter deletes the interview.
+- **Named processors.** The disclosure tells candidates that LiveKit, Gnani, Groq and Supabase process their data. Each provider's own retention terms apply.
+- **Invites.** Random 256-bit secrets, stored only as hashes, carried in the URL fragment, expiring after 7 days. Candidate room tokens last 15 minutes, cover one room, and can publish a microphone only.
+- **Recruiter access.** A single shared bearer secret. There are no per-user accounts yet.
+- **Humans decide.** The report has no recommendation field. Only a recruiter can record advance or reject.
 
-### 1. Database (Supabase)
+## Documentation and contributing
 
-Review the SQL offline first:
+- [ARCHITECTURE.md](ARCHITECTURE.md): components, lifecycle, voice pipeline, Director, LLM roles, evaluation, persistence, security, deployment, trade-offs and current limitations.
+- [FINAL_ARCHITECTURE.md](FINAL_ARCHITECTURE.md): the original build brief. Where it differs, ARCHITECTURE.md reflects the code.
+- The public `/architecture` page in the web app presents the same system visually.
 
-```powershell
-python -m alembic -c migrations/alembic.ini upgrade head --sql
-```
-
-Apply it with a session or direct connection (not the transaction pooler), from a network that can reach it:
-
-```powershell
-python -m alembic -c migrations/alembic.ini upgrade head
-```
-
-The migration is not part of the Render start command, so a deploy never changes the schema on its own.
-
-### 2. API (Render)
-
-Create a Blueprint from `render.yaml`. Fill in the secrets marked `sync: false`. Use an always-on plan, because the Analyst and Evaluator consumers run inside the API process. Start command: `uvicorn api.main:app --host 0.0.0.0 --port $PORT`. Health checks:
-
-- `GET /healthz` is liveness only.
-- `GET /readyz` runs `SELECT 1` and returns 503 when the DB is unreachable. Neither returns details.
-
-Locally on Windows use `python -m api.main`. It selects the event loop psycopg needs. Linux does not need it.
-
-### 3. Agent (LiveKit Cloud)
-
-The `Dockerfile` builds from the repo root and copies only `agent/` and `core/`. Create and deploy with the `lk agent` commands, and pass the agent variables above as secrets. Check `lk agent create --help` for the exact flags. The agent does not depend on the API process.
-
-### 4. Web (Vercel)
-
-Import the repo, set the root directory to `web`, and set `NEXT_PUBLIC_API_URL`. Then set `WEB_ORIGIN` on Render to the resulting origin.
-
-### Not yet verified
-
-- The Docker image build and the hosted deploys have not been run.
-- A startup against Supabase from a real deploy host has not been run.
-- The Analyst's coverage is not fed into the Director. That is a known limitation.
-
-### Deleting an interview (migration 0002)
-
-`DELETE /v1/interviews/{id}` (recruiter token) permanently deletes an interview, its sessions, events, ledger, jobs and evaluations in one transaction. It returns 409 while any session is active (status `active`, or claimed by an agent and not completed). The `events` table stays append-only: revision `0002` replaces the events trigger function so a DELETE is allowed only inside this operation, for events of that one interview (the transaction sets `parakh.deleting_interview` with `set_config(..., true)`, which ends at commit or rollback). UPDATE is still always rejected and the interviews immutability trigger is unchanged. Apply it before using Delete against Supabase: `python -m alembic -c migrations/alembic.ini upgrade head`. Without it, deleting an interview that has events fails and rolls back. Anyone with database credentials could set the same setting, so this guards against mistakes, not a hostile database role.
+To contribute, keep changes small and tested, run the commands above before opening a pull request, and never commit `.env` or any credentials. No license file is included in the repository.
