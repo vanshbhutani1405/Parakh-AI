@@ -8,6 +8,7 @@ import { Button, Logo } from "./ui";
 const NAV = [
   { href: "/dashboard", label: "Interviews" },
   { href: "/interviews/new", label: "New interview" },
+  { href: "/architecture", label: "Architecture" },
 ];
 
 export function RecruiterShell({ children, onSignOut }: { children: ReactNode; onSignOut: () => void }) {

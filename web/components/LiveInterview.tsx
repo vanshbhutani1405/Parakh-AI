@@ -7,6 +7,7 @@ import type { Room } from "livekit-client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError, candidate, errorMessage } from "@/lib/api";
 import { fmtClock } from "@/lib/format";
+import { interviewerStatus } from "@/lib/interviewer-status";
 import { inviteSecret } from "@/lib/session";
 import type { CandidateDetails, JoinResponse } from "@/lib/types";
 import { Badge, Button, Notice, Spinner } from "./ui";
@@ -28,6 +29,8 @@ export function LiveInterview({
   const [micOn, setMicOn] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
   const [agentPresent, setAgentPresent] = useState(false);
+  const [agentSeen, setAgentSeen] = useState(false);
+  const [leftButNotCompleted, setLeftButNotCompleted] = useState(false);
   const [speaker, setSpeaker] = useState<"agent" | "you" | null>(null);
   const [deadline, setDeadline] = useState<string | null>(initial.deadline_at ?? details.deadline_at);
   const [now, setNow] = useState(() => Date.now());
@@ -60,7 +63,12 @@ export function LiveInterview({
     const refresh = () => {
       if (!current()) return;
       setMicOn(room.localParticipant.isMicrophoneEnabled);
-      setAgentPresent(room.remoteParticipants.size > 0);
+      const present = room.remoteParticipants.size > 0;
+      setAgentPresent(present);
+      if (present) {
+        setAgentSeen(true);
+        setLeftButNotCompleted(false);
+      }
       setNeedsAudio(!room.canPlaybackAudio);
     };
 
@@ -131,6 +139,29 @@ export function LiveInterview({
       clearInterval(poll);
     };
   }, [secret, finish]);
+
+  // The interviewer leaves the room when the interview ends. Ask the server at once, instead of waiting for the
+  // slower poll above, so the candidate sees the end screen rather than a "joining" message.
+  useEffect(() => {
+    if (!agentSeen || agentPresent || phase !== "live") return;
+    let alive = true;
+    const check = async () => {
+      try {
+        const d = await candidate.details(secret);
+        if (!alive) return;
+        if (d.status === "completed") finish("completed");
+        else setLeftButNotCompleted(true);
+      } catch {
+        /* transient; the next check tries again */
+      }
+    };
+    void check();
+    const t = setInterval(check, 2000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [agentSeen, agentPresent, phase, secret, finish]);
 
   async function toggleMic() {
     const room = roomRef.current;
@@ -204,14 +235,14 @@ export function LiveInterview({
           </span>
         </div>
         <p className="mt-4 text-sm text-ink-500" aria-live="polite">
-          {phase !== "live" ? connLabel : speaker === "agent" ? "The interviewer is speaking" : speaker === "you" ? "You are speaking" : agentPresent ? "Listening" : "Waiting for the interviewer to join…"}
+          {phase !== "live" ? connLabel : interviewerStatus({ speaker, agentPresent, agentSeen, leftButNotCompleted, remainingS: remaining })}
         </p>
       </div>
 
       <ul className="mb-6 grid gap-2 text-sm sm:grid-cols-3" aria-label="Status">
         <li className="flex items-center justify-between rounded-xl bg-surface px-3 py-2 sm:flex-col sm:items-start sm:gap-1"><span className="text-ink-500">Connection</span><Badge tone={connTone}>{connLabel}</Badge></li>
         <li className="flex items-center justify-between rounded-xl bg-surface px-3 py-2 sm:flex-col sm:items-start sm:gap-1"><span className="text-ink-500">Microphone</span><Badge tone={micOn ? "green" : "amber"}>{micOn ? "On" : "Off"}</Badge></li>
-        <li className="flex items-center justify-between rounded-xl bg-surface px-3 py-2 sm:flex-col sm:items-start sm:gap-1"><span className="text-ink-500">Interviewer</span><Badge tone={agentPresent ? "green" : "neutral"}>{agentPresent ? "Present" : "Not yet"}</Badge></li>
+        <li className="flex items-center justify-between rounded-xl bg-surface px-3 py-2 sm:flex-col sm:items-start sm:gap-1"><span className="text-ink-500">Interviewer</span><Badge tone={agentPresent ? "green" : "neutral"}>{agentPresent ? "Present" : agentSeen ? "Left" : "Not yet"}</Badge></li>
       </ul>
 
       <div className="space-y-3">
