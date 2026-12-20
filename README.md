@@ -228,3 +228,7 @@ Import the repo, set the root directory to `web`, and set `NEXT_PUBLIC_API_URL`.
 - The Docker image build and the hosted deploys have not been run.
 - A startup against Supabase from a real deploy host has not been run.
 - The Analyst's coverage is not fed into the Director. That is a known limitation.
+
+### Deleting an interview (migration 0002)
+
+`DELETE /v1/interviews/{id}` (recruiter token) permanently deletes an interview, its sessions, events, ledger, jobs and evaluations in one transaction. It returns 409 while any session is active (status `active`, or claimed by an agent and not completed). The `events` table stays append-only: revision `0002` replaces the events trigger function so a DELETE is allowed only inside this operation, for events of that one interview (the transaction sets `parakh.deleting_interview` with `set_config(..., true)`, which ends at commit or rollback). UPDATE is still always rejected and the interviews immutability trigger is unchanged. Apply it before using Delete against Supabase: `python -m alembic -c migrations/alembic.ini upgrade head`. Without it, deleting an interview that has events fails and rolls back. Anyone with database credentials could set the same setting, so this guards against mistakes, not a hostile database role.

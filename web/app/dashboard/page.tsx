@@ -1,12 +1,14 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { errorMessage, recruiter } from "@/lib/api";
 import { fmtDate, fmtMinutes, sessionLabel, type SessionLabel } from "@/lib/format";
 import { useRecruiter } from "@/lib/session";
 import type { InterviewListItem } from "@/lib/types";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { RecruiterShell } from "@/components/RecruiterShell";
+import { deleteThenRefresh } from "@/lib/delete-flow";
 import { Badge, Button, Loading, Notice, PageHeader } from "@/components/ui";
 
 const TONE: Record<SessionLabel, "neutral" | "blue" | "green" | "amber"> = {
@@ -21,18 +23,48 @@ export default function Dashboard() {
   const [items, setItems] = useState<InterviewListItem[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!token) return;
-    const ctl = new AbortController();
-    recruiter
-      .listInterviews(token, ctl.signal)
-      .then(setItems)
-      .catch((e) => {
+  const [pending, setPending] = useState<InterviewListItem | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!token) return;
+      try {
+        setItems(await recruiter.listInterviews(token, signal));
+        setError(null);
+      } catch (e) {
         if (e instanceof DOMException && e.name === "AbortError") return;
         if (!handleAuthError(e)) setError(errorMessage(e));
-      });
+      }
+    },
+    [token, handleAuthError],
+  );
+
+  useEffect(() => {
+    const ctl = new AbortController();
+    void load(ctl.signal);
     return () => ctl.abort();
-  }, [token, handleAuthError]);
+  }, [load]);
+
+  const closeDialog = useCallback(() => {
+    setPending(null);
+    setDeleteError(null);
+  }, []);
+
+  async function confirmDelete() {
+    if (!pending || !token) return;
+    setDeleting(true);
+    setDeleteError(null);
+    const result = await deleteThenRefresh({
+      remove: () => recruiter.deleteInterview(token, pending.id),
+      reload: () => load(),
+      describe: (e) => (handleAuthError(e) ? "Your session expired. Sign in again." : errorMessage(e)),
+    });
+    setDeleting(false);
+    if (result.kind === "deleted") closeDialog();
+    else setDeleteError(result.message);
+  }
 
   return (
     <RecruiterShell onSignOut={signOut}>
@@ -70,9 +102,19 @@ export default function Dashboard() {
                   </p>
                   <p className="mt-2 line-clamp-2 text-sm text-ink-500">{i.criteria.join(" · ")}</p>
                 </div>
-                <Link href={`/interviews/${i.id}`} className="shrink-0">
-                  <Button variant="secondary">Open</Button>
-                </Link>
+                <div className="flex shrink-0 gap-2">
+                  <Link href={`/interviews/${i.id}`}>
+                    <Button variant="secondary">Open</Button>
+                  </Link>
+                  <Button
+                    variant="secondary"
+                    className="text-bad-600 hover:text-bad-600"
+                    onClick={() => setPending(i)}
+                    aria-label={`Delete interview ${i.role}`}
+                  >
+                    Delete
+                  </Button>
+                </div>
               </div>
               {i.sessions.length > 0 && (
                 <ul className="divide-y divide-ink-200 border-t border-ink-200 bg-surface/60">
@@ -99,6 +141,24 @@ export default function Dashboard() {
             </li>
           ))}
         </ul>
+      )}
+      {pending && (
+        <ConfirmDialog
+          title="Delete this interview permanently?"
+          confirmLabel="Delete permanently"
+          busy={deleting}
+          error={deleteError}
+          onConfirm={confirmDelete}
+          onCancel={closeDialog}
+        >
+          <p>
+            <span className="font-medium text-ink-900">{pending.role}</span> and everything under it will be deleted: its plan, all
+            {" "}{pending.sessions.length} candidate session{pending.sessions.length === 1 ? "" : "s"}, transcripts, evidence, evaluations and
+            recruiter decisions.
+          </p>
+          <p className="font-medium text-bad-600">This cannot be undone. Invite links stop working immediately.</p>
+          <p>An interview with an active session cannot be deleted.</p>
+        </ConfirmDialog>
       )}
     </RecruiterShell>
   );

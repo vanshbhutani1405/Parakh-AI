@@ -185,6 +185,21 @@ class DecisionRequest(BaseModel):
     decision: Literal["advance", "reject"]
 
 
+@router.delete("/interviews/{interview_id}", dependencies=[Depends(require_recruiter)])
+async def delete_interview(interview_id: uuid.UUID, request: Request) -> dict:
+    """Permanent. Refused while any session is active; otherwise everything under the interview goes."""
+    try:
+        counts = await store.delete_interview(request.app.state.db, interview_id)
+    except store.NotFound:
+        raise HTTPException(status_code=404, detail="interview not found") from None
+    except store.ActiveSession:
+        raise HTTPException(
+            status_code=409, detail="This interview has an active session. Wait for it to finish, then delete it."
+        ) from None
+    logger.info("interview_deleted sessions=%d", counts["sessions"])
+    return {"deleted": True, **counts}
+
+
 @router.put("/sessions/{session_id}/decision", dependencies=[Depends(require_recruiter)])
 async def save_decision(session_id: uuid.UUID, body: DecisionRequest, request: Request) -> dict:
     """The recruiter's own decision. Nothing in the system sets it automatically."""

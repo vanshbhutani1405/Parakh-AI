@@ -10,6 +10,7 @@ Run:  python -m unittest tests.test_api -v
 import json
 import os
 import unittest
+import unittest.mock
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -33,7 +34,8 @@ from api.auth import invite_hash  # noqa: E402
 from api.dispatch import LiveKitGateway  # noqa: E402
 from api.main import create_app  # noqa: E402
 from core import store  # noqa: E402
-from core.db import jobs as jobs_table, sessions  # noqa: E402
+from core.db import evaluations as evaluations_table, events as events_table, jobs as jobs_table, ledger_entries as ledger_table, sessions  # noqa: E402
+from sqlalchemy import func  # noqa: E402
 from core.planner import PlanError, criterion_ids  # noqa: E402
 from core.settings import Settings  # noqa: E402
 from tests import test_store as ts  # noqa: E402
@@ -154,6 +156,22 @@ class ApiCase(ts.StoreCase):
         )
         return secret, record.id
 
+    async def jobs(self, sid: uuid.UUID, kind: str) -> list:
+        async with self.db.connect() as conn:
+            return list((await conn.execute(select(jobs_table).where(
+                jobs_table.c.session_id == sid, jobs_table.c.kind == kind))).mappings())
+
+    async def active(self, owner: str = "agent-a"):
+        secret, sid = await self.invite()
+        await self.join(secret)
+        claimed = await store.claim_ownership(self.db, sid, owner)
+        state = ts.SessionState(director=ts.d.start(self.plan, ts.T0).snapshot)
+        started = await store.start_session(
+            self.db, sid, owner, claimed.version, state,
+            ts.to_datetime(ts.T0), ts.to_datetime(state.director.deadline_at),
+        )
+        return secret, sid, state, started.version
+
     @staticmethod
     def bearer(secret: str) -> dict:
         return {"Authorization": f"Bearer {secret}"}
@@ -197,6 +215,19 @@ class RecruiterAuthTest(ApiCase):
         bad = await call(self.app, "OPTIONS", "/v1/interviews",
                          {"Origin": "http://evil.example", "Access-Control-Request-Method": "GET"})
         self.assertNotIn("access-control-allow-origin", bad[2])
+
+    async def test_cors_preflight_allows_delete_only_from_the_web_origin(self) -> None:
+        path = f"/v1/interviews/{uuid.uuid4()}"
+        ok = await call(self.app, "OPTIONS", path,
+                        {"Origin": "http://localhost:3000", "Access-Control-Request-Method": "DELETE",
+                         "Access-Control-Request-Headers": "authorization"})
+        self.assertEqual(ok[0], 200)
+        self.assertIn("DELETE", ok[2].get("access-control-allow-methods", ""))
+        bad = await call(self.app, "OPTIONS", path,
+                         {"Origin": "http://evil.example", "Access-Control-Request-Method": "DELETE"})
+        self.assertNotIn("access-control-allow-origin", bad[2])
+        self.assertEqual((await call(self.app, "OPTIONS", path,
+                                     {"Origin": "http://localhost:3000", "Access-Control-Request-Method": "PATCH"}))[0], 400)
 
 
 class PlannerTest(ApiCase):
@@ -356,6 +387,160 @@ class JoinTest(ApiCase):
         await self.assert_nothing_issued(sid)
 
 
+class DeleteInterviewTest(ApiCase):
+    ADMIN = {"Authorization": f"Bearer {SETTINGS.recruiter_token}"}
+
+    async def delete(self, interview_id, headers=None):
+        return await call(self.app, "DELETE", f"/v1/interviews/{interview_id}", self.ADMIN if headers is None else headers)
+
+    async def count(self, table, sid=None) -> int:
+        async with self.db.connect() as conn:
+            q = select(func.count()).select_from(table)
+            if sid is not None:
+                q = q.where(table.c.session_id == sid)
+            return await conn.scalar(q)
+
+    async def completed_session_with_data(self):
+        """An ended session with an answer, a ledger row, an evaluation and its jobs."""
+        secret, sid, state, version = await self.active()
+        answer = await store.append_event(self.db, sid, "agent-a", version, ts.answer_event("t1", "I built a cache"), state)
+        await store.append_ledger(self.db, sid, answer.event.id, [store.LedgerEntry(
+            criterion_id="python", evidence={"quotes": []}, gaps=[], coverage=0.5)])
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer(secret))
+        await store.save_evaluation(self.db, sid, dict(
+            transcript_hash="h", rubric_version="r", model="m", prompt_version="p", runs_json={},
+            verified_report={}, flags=[], score=None, coverage=0.0))
+        return sid
+
+    async def test_requires_the_recruiter_token(self) -> None:
+        for headers in ({}, {"Authorization": "Bearer wrong"}):
+            self.assertEqual((await self.delete(self.interview_id, headers))[0], 401)
+        secret, _ = await self.invite()
+        self.assertEqual((await self.delete(self.interview_id, self.bearer(secret)))[0], 401)  # a candidate invite is not enough
+        self.assertEqual(len(await store.list_interviews(self.db)), 1)
+
+    async def test_unknown_interview_is_404(self) -> None:
+        self.assertEqual((await self.delete(uuid.uuid4()))[0], 404)
+
+    async def test_an_active_session_blocks_deletion_and_nothing_is_removed(self) -> None:
+        _, sid, _, _ = await self.active()
+        status, data, _ = await self.delete(self.interview_id)
+        self.assertEqual(status, 409)
+        self.assertIn("active session", data["detail"])
+        self.assertEqual((await self.row(sid))["status"], "active")
+        self.assertEqual(len(await store.list_interviews(self.db)), 1)
+        self.assertGreater(await self.count(events_table, sid), 0)
+
+    async def test_a_session_an_agent_has_claimed_but_not_started_also_blocks(self) -> None:
+        _, sid = await self.invite()
+        await store.claim_ownership(self.db, sid, "agent-a")
+        self.assertEqual((await self.row(sid))["status"], "invited")
+        self.assertEqual((await self.delete(self.interview_id))[0], 409)
+        self.assertEqual(len(await store.list_interviews(self.db)), 1)
+
+    async def test_deletes_everything_under_the_interview_and_nothing_else(self) -> None:
+        sid = await self.completed_session_with_data()
+        _, unstarted = await self.invite()  # an unused invite goes too
+        other = await store.create_interview(self.db, self.plan, "jd", "p1", "m")
+        other_session = (await store.create_session(self.db, other, "hash-other", datetime.now(UTC) + timedelta(days=1))).id
+        await store.claim_ownership(self.db, other_session, "agent-z")  # unrelated and even active-like: untouched
+        before_other = await self.count(events_table, other_session)
+        self.assertGreater(await self.count(events_table, sid), 1)
+        self.assertEqual(await self.count(evaluations_table, sid), 1)
+        self.assertEqual(await self.count(ledger_table, sid), 1)
+        self.assertGreater(await self.count(jobs_table, sid), 1)
+
+        status, data, _ = await self.delete(self.interview_id)
+        self.assertEqual((status, data["deleted"], data["sessions"]), (200, True, 3))  # incl. the base fixture session
+        for table in (events_table, evaluations_table, ledger_table, jobs_table):
+            self.assertEqual(await self.count(table, sid), 0, table.name)
+        for gone in (sid, unstarted, self.sid):
+            with self.assertRaises(store.NotFound):
+                await store.get_session(self.db, gone)
+        self.assertEqual([i.id for i, _ in await store.list_interviews(self.db)], [other])  # the dashboard list
+        self.assertEqual(await self.count(events_table, other_session), before_other)
+        self.assertEqual((await self.delete(self.interview_id))[0], 404)  # repeat is a clean 404
+
+    async def test_any_failure_rolls_back_every_deletion(self) -> None:
+        sid = await self.completed_session_with_data()
+        real = store.delete
+        calls = []
+
+        def failing(table):
+            calls.append(table.name)
+            if table is store.interviews:
+                raise RuntimeError("boom at the last step")
+            return real(table)
+
+        with unittest.mock.patch.object(store, "delete", failing):
+            with self.assertRaises(RuntimeError):
+                await store.delete_interview(self.db, self.interview_id)
+        self.assertIn("events", calls)  # the earlier deletes did run inside the transaction
+        for table in (events_table, evaluations_table, ledger_table, jobs_table):
+            self.assertGreater(await self.count(table, sid), 0, table.name)
+        await store.get_session(self.db, sid)
+        self.assertEqual(len(await store.list_interviews(self.db)), 1)
+
+    async def test_a_blocked_deletion_leaves_the_active_session_untouched(self) -> None:
+        await self.completed_session_with_data()
+        _, active_sid, _, _ = await self.active("agent-y")
+        before = await self.row(active_sid)
+        self.assertEqual((await self.delete(self.interview_id))[0], 409)
+        self.assertEqual(await self.row(active_sid), before)
+
+
+@unittest.skipUnless(ts.PG_URL, "needs TEST_DATABASE_URL: the guard is a PostgreSQL trigger")
+class EventGuardTest(ApiCase):
+    """The scoped trigger, installed the way the migrations do, in the test's own throwaway schema."""
+
+    async def asyncSetUp(self) -> None:
+        await super().asyncSetUp()
+        from sqlalchemy import text
+
+        from core import guards
+
+        s = self.schema
+        async with self.base.begin() as conn:
+            await conn.execute(text(
+                f"CREATE FUNCTION {s}.reject_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN "
+                "RAISE EXCEPTION '% on %.% is not allowed', TG_OP, TG_TABLE_SCHEMA, TG_TABLE_NAME; END; $$"))
+            await conn.execute(text(
+                f"CREATE TRIGGER events_append_only BEFORE UPDATE OR DELETE ON {s}.events "
+                f"FOR EACH ROW EXECUTE FUNCTION {s}.reject_change()"))
+            for statement in guards.install_statements(s):
+                await conn.execute(text(statement))
+
+    async def test_events_stay_protected_outside_an_interview_deletion(self) -> None:
+        from sqlalchemy import text
+        from sqlalchemy.exc import DBAPIError
+
+        _, sid, _, _ = await self.active()
+        for sql in (f"DELETE FROM {self.schema}.events", f"UPDATE {self.schema}.events SET text = 'x'"):
+            with self.assertRaises(DBAPIError):
+                async with self.base.begin() as conn:
+                    await conn.execute(text(sql))
+        # A setting for another interview does not open the guard either.
+        with self.assertRaises(DBAPIError):
+            async with self.base.begin() as conn:
+                await conn.execute(text("SELECT set_config('parakh.deleting_interview', :v, true)"), {"v": str(uuid.uuid4())})
+                await conn.execute(text(f"DELETE FROM {self.schema}.events"))
+        self.assertGreater(await self.count_events(sid), 0)
+
+    async def count_events(self, sid) -> int:
+        async with self.db.connect() as conn:
+            return await conn.scalar(select(func.count()).select_from(events_table).where(events_table.c.session_id == sid))
+
+    async def test_authorized_deletion_works_and_the_setting_does_not_outlive_the_transaction(self) -> None:
+        from sqlalchemy import text
+
+        _, sid, _, _ = await self.active()
+        await call(self.app, "POST", "/v1/candidate/end", self.bearer((await self.invite())[0]))
+        await store.request_stop(self.db, sid)
+        self.assertEqual((await self.delete(self.interview_id))[0], 200)
+        async with self.base.begin() as conn:
+            self.assertIn(await conn.scalar(text("SELECT current_setting('parakh.deleting_interview', true)")), (None, ""))
+
+
 class TokenTest(unittest.TestCase):
     def test_token_is_room_scoped_mic_only_and_short_lived(self) -> None:
         token = LiveKitGateway(SETTINGS).token("room-1", "candidate-abc")
@@ -386,22 +571,6 @@ class EndTest(ApiCase):
         self.assertEqual((after["version"], after["snapshot"], after["owner"]),
                          (before["version"], before["snapshot"], before["owner"]))
         self.assertEqual((after["status"], await self.jobs(sid, "evaluate")), (before["status"], []))
-
-    async def jobs(self, sid: uuid.UUID, kind: str) -> list:
-        async with self.db.connect() as conn:
-            return list((await conn.execute(select(jobs_table).where(
-                jobs_table.c.session_id == sid, jobs_table.c.kind == kind))).mappings())
-
-    async def active(self, owner: str = "agent-a"):
-        secret, sid = await self.invite()
-        await self.join(secret)
-        claimed = await store.claim_ownership(self.db, sid, owner)
-        state = ts.SessionState(director=ts.d.start(self.plan, ts.T0).snapshot)
-        started = await store.start_session(
-            self.db, sid, owner, claimed.version, state,
-            ts.to_datetime(ts.T0), ts.to_datetime(state.director.deadline_at),
-        )
-        return secret, sid, state, started.version
 
     async def test_end_completes_an_active_session_with_event_and_evaluate_job(self) -> None:
         secret, sid, _, _ = await self.active()

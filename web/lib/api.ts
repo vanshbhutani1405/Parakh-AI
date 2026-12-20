@@ -75,6 +75,8 @@ export const recruiter = {
     request<InterviewDetail>(`/interviews/${id}`, { token, signal }),
   createInterview: (token: string, body: CreateInterviewBody) =>
     request<{ id: string; plan: Plan }>("/interviews", { method: "POST", token, body }),
+  deleteInterview: (token: string, id: string) =>
+    request<{ deleted: boolean; sessions: number }>(`/interviews/${id}`, { method: "DELETE", token }),
   createInvite: (token: string, id: string) =>
     request<Invite>(`/interviews/${id}/invites`, { method: "POST", token }),
   getSession: (token: string, id: string, signal?: AbortSignal) =>

@@ -11,11 +11,12 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from sqlalchemy.exc import IntegrityError
 
+from core.guards import DELETE_SETTING
 from core.db import DECISIONS, evaluations, events, interviews, jobs, ledger_entries, sessions
 from core.plan import InterviewPlan
 
@@ -44,6 +45,10 @@ class VersionConflict(StoreError):
 
 class SessionCompleted(StoreError):
     """Late write after completion."""
+
+
+class ActiveSession(StoreError):
+    """An interview with a running or starting session cannot be deleted."""
 
 
 class InvalidState(StoreError):
@@ -253,6 +258,38 @@ async def request_stop(db: AsyncEngine, session_id: uuid.UUID) -> SessionRecord:
             await _enqueue(conn, session_id, "evaluate", f"evaluate:{session_id}")
         await conn.execute(update(sessions).where(sessions.c.id == session_id).values(**values))
         return await _session(conn, session_id, lock=False)
+
+
+async def delete_interview(db: AsyncEngine, interview_id: uuid.UUID) -> dict[str, int]:
+    """Permanently delete an interview and everything under it, in one transaction.
+
+    The interview row is locked first (a new invite or session needs a share lock on it), then every
+    session row (the agent's start, claim and writes lock the session), so no session can become active
+    between the check and the delete. Active means status `active`, or an agent has claimed a session
+    that is not completed yet. Any failure rolls everything back. On PostgreSQL the events trigger is
+    opened only for this interview, only for this transaction (see `core.guards`).
+    """
+    async with db.begin() as conn:
+        found = (await conn.execute(select(interviews.c.id).where(interviews.c.id == interview_id).with_for_update())).first()
+        if found is None:
+            raise NotFound(f"interview {interview_id}")
+        rows = (
+            await conn.execute(select(sessions).where(sessions.c.interview_id == interview_id).with_for_update())
+        ).mappings().all()
+        if any(r["status"] == "active" or (r["status"] != "completed" and r["owner"] is not None) for r in rows):
+            raise ActiveSession("an interview with an active session cannot be deleted")
+        ids = [r["id"] for r in rows]
+        if conn.dialect.name == "postgresql":
+            await conn.execute(text("SELECT set_config(:name, :value, true)"), {"name": DELETE_SETTING, "value": str(interview_id)})
+        counts = {"sessions": len(ids)}
+        if ids:
+            counts["evaluations"] = (await conn.execute(delete(evaluations).where(evaluations.c.session_id.in_(ids)))).rowcount
+            counts["ledger_entries"] = (await conn.execute(delete(ledger_entries).where(ledger_entries.c.session_id.in_(ids)))).rowcount
+            counts["jobs"] = (await conn.execute(delete(jobs).where(jobs.c.session_id.in_(ids)))).rowcount
+            counts["events"] = (await conn.execute(delete(events).where(events.c.session_id.in_(ids)))).rowcount
+            await conn.execute(delete(sessions).where(sessions.c.id.in_(ids)))
+        await conn.execute(delete(interviews).where(interviews.c.id == interview_id))
+        return counts
 
 
 async def record_decision(
