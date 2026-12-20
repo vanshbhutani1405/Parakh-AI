@@ -62,6 +62,9 @@ export default function SignIn() {
                 aria-describedby={error ? "token-error" : undefined}
                 required
               />
+              <p className="mt-2 text-xs leading-relaxed text-ink-500">
+                The backend is hosted on Render&apos;s free tier and may take a little time to wake up after inactivity. Please allow a few moments for the application to become ready.
+              </p>
             </div>
             {error && (
               <div id="token-error">
